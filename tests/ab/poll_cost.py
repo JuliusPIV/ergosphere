@@ -8,7 +8,8 @@
 serve runs that side's ergosphere.py with one change: each full /proc pass
 (ProcScan) appends a line to the count file.  Ten stand-in CLI groks (argv[0]
 "grok", a session id on the command line) hold ten seeded sessions, as in the
-issue's measurement.  Stdlib only.
+issue's measurement.  grok on the server's PATH is the stand-in TUI
+(fakegrok.py): the server refuses to start without a grok.  Stdlib only.
 """
 import importlib.util
 import json
@@ -20,6 +21,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 POLLS = 10
 ORDER = ["poll_reuse", "poll_sees_start", "poll_list_sees_start", "poll_sees_quit"]
 
@@ -92,7 +94,11 @@ def median_ms(samples):
 
 
 def run(code, port, work):
-    home = os.path.join(work, "home")
+    home, bin_dir = os.path.join(work, "home"), os.path.join(work, "bin")
+    os.makedirs(bin_dir)
+    with open(os.path.join(bin_dir, "grok"), "w") as handle:
+        handle.write('#!/bin/bash\nexec -a grok python3 -B "%s/fakegrok.py" "$@"\n' % HERE)
+    os.chmod(os.path.join(bin_dir, "grok"), 0o755)
     count_file = os.path.join(work, "scans")
     sids = [str(uuid.uuid4()) for _ in range(11)]
     for sid in sids:
@@ -100,10 +106,10 @@ def run(code, port, work):
     config = os.path.join(work, "config.json")
     with open(config, "w") as handle:
         json.dump({"bind": "127.0.0.1", "port": int(port)}, handle)
-    env = dict(os.environ, HOME=home, ERGOSPHERE_CONFIG=config)
+    env = dict(os.environ, HOME=home, ERGOSPHERE_CONFIG=config, PATH=bin_dir + ":" + os.environ["PATH"])
     log = open(os.path.join(work, "server.log"), "w")
     server = subprocess.Popen(
-        [sys.executable, "-B", os.path.abspath(__file__), "serve", code, count_file,
+        [sys.executable, "-B", os.path.abspath(__file__), "serve", os.path.abspath(code), count_file,
          "--bind", "127.0.0.1", "--port", str(port)],
         cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT)
     base = "http://127.0.0.1:%s" % port
@@ -112,7 +118,8 @@ def run(code, port, work):
     checks, info, groks = {}, {}, []
     try:
         ready = lambda: "ERGOSPHERE_READY" in open(os.path.join(work, "server.log")).read()
-        if not wait_for(ready):
+        # Stop waiting as soon as the server exits: its log says why.
+        if not wait_for(lambda: ready() or server.poll() is not None) or not ready():
             raise RuntimeError("server not ready")
         groks = [cli_grok(sid) for sid in sids[:10]]
         if not wait_for(lambda: all(is_grok_for(p.pid, s) for p, s in zip(groks, sids)) and
@@ -174,18 +181,27 @@ def summary(apath, bpath):
     width = 44
     lines = ["", "Issue #42: polls with ten stand-in CLI groks; median of %d polls each" % POLLS,
              "%-20s %-*s %-*s %s" % ("check", width, "A", width, "B", "same")]
-    regress = []
+    regress, broken = [], []
     for name in ORDER:
         ca = (a.get("checks") or {}).get(name) or {"ok": False, "value": "not run"}
         cb = (b.get("checks") or {}).get(name) or {"ok": False, "value": "not run"}
         cell = lambda c: ("%s %s" % ("PASS" if c["ok"] else "FAIL", c["value"]))[:width]
         if ca["ok"] and not cb["ok"]:
             regress.append(name)
+        for side, c in (("A", ca), ("B", cb)):
+            if c["value"].startswith("not r"):
+                broken.append("%s %s" % (side, name))
         lines.append("%-20s %-*s %-*s %s" % (name, width, cell(ca), width, cell(cb), "yes" if ca == cb else "NO"))
     if regress:
         lines.append("REGRESSION: passes on A, fails on B: %s" % ", ".join(regress))
+    # A check that never ran measured nothing, so it fails the A/B on either side.
+    if broken:
+        lines.append("DID NOT RUN: %s" % ", ".join(broken))
+    failed_b = [name for name in ORDER if not ((b.get("checks") or {}).get(name) or {}).get("ok")]
+    if failed_b:
+        lines.append("B FAILS: %s" % ", ".join(failed_b))
     print("\n".join(lines))
-    return 1 if regress else 0
+    return 1 if regress or broken or failed_b else 0
 
 
 def main(argv):
