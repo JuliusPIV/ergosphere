@@ -75,15 +75,24 @@ def start(code, port, work, tag):
     return server, rfd, filler
 
 
-def stop(server, rfd, filler, log, path):
-    reader = threading.Thread(target=blocked_log.read_until, args=(rfd, log, ["\x00never\x00"], 30), daemon=True)
-    reader.start()
+def flow(rfd, log, readers):
+    """Read the log from now on (one reader per server); it ends at EOF."""
+    if not readers:
+        readers.append(threading.Thread(
+            target=blocked_log.read_until, args=(rfd, log, ["\x00never\x00"], 60), daemon=True))
+        readers[0].start()
+
+
+def stop(server, rfd, filler, log, path, readers):
+    flow(rfd, log, readers)
     if server.poll() is None:
         server.kill()
     server.wait()
+    # The last write end: the reader sees EOF and returns before rfd closes.
     os.close(filler)
-    reader.join(5)
-    os.close(rfd)
+    readers[0].join(10)
+    if not readers[0].is_alive():
+        os.close(rfd)
     with open(path, "w") as handle:
         handle.write(log[0].replace("\0", ""))
 
@@ -91,7 +100,7 @@ def stop(server, rfd, filler, log, path):
 def stop_in_drain(code, port, work):
     base = "http://127.0.0.1:%s" % port
     server, rfd, filler = start(code, port, work, "drain")
-    log = [""]
+    log, readers = [""], []
     try:
         if not blocked_log.read_until(rfd, log, ["ERGOSPHERE_READY"], 60):
             return check(False, "server not ready")
@@ -111,24 +120,24 @@ def stop_in_drain(code, port, work):
         except subprocess.TimeoutExpired:
             pass
         # Let the log flow so a re-exec'd image can answer, then say what runs.
-        threading.Thread(target=blocked_log.read_until, args=(rfd, log, ["\x00never\x00"], 30), daemon=True).start()
+        flow(rfd, log, readers)
         wait_for(lambda: listening(port), 10)
         status, body = blocked_log.request(base, "/health")
         same = status == 200 and body.get("pid") == server.pid
         return check(False, "pid %s left running%s" % (server.pid, ", re-exec'd and serving" if same else ""))
     finally:
-        stop(server, rfd, filler, log, os.path.join(work, "drain.log"))
+        stop(server, rfd, filler, log, os.path.join(work, "drain.log"), readers)
 
 
 def restart_no_stop(code, port, work):
     base = "http://127.0.0.1:%s" % port
     server, rfd, filler = start(code, port, work, "plain")
-    log = [""]
+    log, readers = [""], []
     try:
         if not blocked_log.read_until(rfd, log, ["ERGOSPHERE_READY"], 60):
             return check(False, "server not ready")
         _status, before = blocked_log.request(base, "/health")
-        threading.Thread(target=blocked_log.read_until, args=(rfd, log, ["\x00never\x00"], 60), daemon=True).start()
+        flow(rfd, log, readers)
         status, body = blocked_log.request(base, "/settings", {"action": "restart"})
         if status != 200:
             return check(False, "restart %s %s" % (status, body.get("error", "")))
@@ -142,7 +151,7 @@ def restart_no_stop(code, port, work):
         _status, now = blocked_log.request(base, "/health")
         return check(now.get("pid") == server.pid, "back on pid %s (was %s)" % (now.get("pid"), server.pid))
     finally:
-        stop(server, rfd, filler, log, os.path.join(work, "plain.log"))
+        stop(server, rfd, filler, log, os.path.join(work, "plain.log"), readers)
 
 
 def run(code, port, work):
