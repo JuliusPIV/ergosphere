@@ -60,9 +60,10 @@ const show = s => `${s.status.slice(0, 28)} | stop ${s.stop} | new ${s.fresh} | 
     await p.goto(`${base}/chat?resume=${sid}`);
     await until(p, s => /fake grok ready/.test(s.out));
     fs.writeFileSync(ctl, 'exit');
-    // The page's terminal is live when grok exits: the ended frame decides.
-    // The page shows unsaved in the same step that ends it: no second wait.
-    let s = await until(p, s => s.ended);
+    // The page's terminal is live when grok exits.  Ended comes first; the
+    // server's summary scan then sends "unsaved" in a second ended frame, so
+    // wait for that (A never sends it: its wait runs to the deadline).
+    let s = await until(p, unsaved);
     checks.unsaved_page_live = check(unsaved(s), show(s));
     // A click on an ended terminal opens "Resume this session?" (#52) on a
     // saved session.  Here it must not: its Resume can never work.
@@ -84,10 +85,10 @@ const show = s => `${s.status.slice(0, 28)} | stop ${s.stop} | new ${s.fresh} | 
     await until(p, s => /fake grok ready/.test(s.out));
     await p.click('#stop');
     s = await until(p, s => s.ended);
-    if (!unsaved(s)) {
-      await p.click('#stop');
-      s = await until(p, unsaved);
-    }
+    // Resume, unless the unsaved frame already hid it: one in-page step, so
+    // that frame cannot hide the button between a look and a click.
+    await p.evaluate(() => { const b = document.getElementById('stop'); if (!b.hidden) b.click(); });
+    s = await until(p, s => unsaved(s) || /unknown session|could not resume/.test(s.status));
     checks.unsaved_quit = check(unsaved(s), show(s));
   } finally {
     await b.close();
