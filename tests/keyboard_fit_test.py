@@ -9,11 +9,10 @@ scroll events, which is all the page can observe of a real keyboard.
 
 Per device profile (Pixel 7: keyboard 320px, no pan; iPhone 14 viewport in
 Chrome: keyboard 300px, visual viewport panned to the bottom as iOS does to
-show the focused field; iPhone 14 zoomed: the same pan at scale 2): tap the
-terminal, open the keyboard, then close it.
-Open: the terminal has fewer rows, grok redrew at that size, the unzoomed
-terminal lies inside the visible area, and the zoomed page follows the pan.
-Closed: the rows are back to the full-height count.
+show the focused field): tap the terminal, open the keyboard, then close it.
+Open: the terminal has fewer rows, grok redrew at that size, and the
+terminal's first and last rows lie inside the visible area.  Closed: the rows are
+back to the full-height count.
 
 Run: python3 -B tests/keyboard_fit_test.py
 Needs node's playwright module (NODE_PATH) and Chrome at /usr/bin/google-chrome
@@ -80,22 +79,17 @@ async function settle(p, pred, ms) {
   return s;
 }
 const drawn = s => s.grok === s.rows + 'x' + s.cols;
-async function device(b, name, kb, pan, scale = 1) {
+async function device(b, name, kb, pan) {
   const ctx = await b.newContext({...devices[name]});
   const p = await ctx.newPage();
   await p.addInitScript(fakeKeyboard);
   await p.goto(url);
-  if (scale !== 1) {
-    const cdp = await ctx.newCDPSession(p);
-    await cdp.send('Emulation.setPageScaleFactor', {pageScaleFactor: scale});
-    await wait(100);
-  }
   const closed = await settle(p, drawn, 30000);
   const box = await p.evaluate(() => document.querySelector('#term .xterm-screen').getBoundingClientRect().toJSON());
   await p.touchscreen.tap(box.left + box.width / 2, box.top + box.height / 2);
   await p.evaluate(([kb, pan]) => {
-    const h = visualViewport.height - kb / visualViewport.scale;
-    window.KB = {height: h, offsetTop: pan ? visualViewport.height - h : 0};
+    const h = innerHeight - kb;
+    window.KB = {height: h, offsetTop: pan ? innerHeight - h : 0};
     visualViewport.dispatchEvent(new Event('resize'));
     if (pan) visualViewport.dispatchEvent(new Event('scroll'));
   }, [kb, pan]);
@@ -115,7 +109,6 @@ async function device(b, name, kb, pan, scale = 1) {
   try {
     res['Pixel 7'] = await device(b, 'Pixel 7', 320, false);
     res['iPhone 14'] = await device(b, 'iPhone 14', 300, true);
-    res['iPhone 14 zoomed'] = await device(b, 'iPhone 14', 300, true, 2);
   } finally { await b.close(); }
   console.log(JSON.stringify(res));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
@@ -201,7 +194,7 @@ def check(name, r):
         fails.append("%s: keyboard open, the terminal kept %s rows (closed %s)" % (name, o["rows"], c["rows"]))
     if o["grok"] != "%sx%s" % (o["rows"], o["cols"]):
         fails.append("%s: keyboard open, grok did not redraw at %sx%s (grok %s)" % (name, o["rows"], o["cols"], o["grok"]))
-    if name != "iPhone 14 zoomed" and not o["lastVisible"]:
+    if not o["lastVisible"]:
         fails.append("%s: keyboard open, the last row (y %s-%s) is outside the visible area (y %s-%s)" % (
             name, o["lastTop"], o["lastBottom"], o["visTop"], o["visBottom"]))
     if not o["firstVisible"]:
@@ -223,7 +216,7 @@ def main():
         print("FAIL keyboard fit: %s" % res["error"])
         return 1
     fails = []
-    for name in ("Pixel 7", "iPhone 14", "iPhone 14 zoomed"):
+    for name in ("Pixel 7", "iPhone 14"):
         fails += check(name, res[name])
     for f in fails:
         print("FAIL %s" % f)

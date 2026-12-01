@@ -13,6 +13,14 @@ terminal must refit to the new layout and grok redraw at it, not wait for
 the zoom to end.  Back at scale 1 the rows stay as they were fitted while
 zoomed, and grok is at that size.
 
+Keyboard and pan while zoomed (iOS model, as keyboard_fit_test fakes it: the
+page sees only visualViewport's height, offsetTop and events; keyboard 300px):
+open the keyboard at scale 1, zoom to 2, close the keyboard, pan to the top
+and back to the bottom, open the keyboard again.  At every step grok's input
+line (the terminal's last row) can be seen or panned to: with the visual
+viewport at the bottom of the layout it is inside it, and panning never moves
+the page out of the layout.  Rows follow the keyboard, not the zoom.
+
 Run: python3 -B tests/pinch_zoom_fit_test.py
 Needs node's playwright module (NODE_PATH) and Chrome at /usr/bin/google-chrome
 (or ERGO_CHROME); skipped without them.  No network, no real grok: the
@@ -59,6 +67,82 @@ async function zoom(p, cdp, scale) {
   }
   return {error: 'no visualViewport resize at scale ' + scale, last: zr};
 }
+function fakeViewport() {
+  window.VV = null;
+  const P = VisualViewport.prototype;
+  for (const k of ['height', 'offsetTop']) {
+    const real = Object.getOwnPropertyDescriptor(P, k).get;
+    Object.defineProperty(P, k, {configurable: true,
+      get() { return window.VV ? window.VV[k] : real.call(this); }});
+  }
+}
+// Rows, grok's size, --vv-top and where the first and last rows lie against
+// the (faked) visual viewport and the layout (innerHeight).
+async function view(p) {
+  return p.evaluate(() => {
+    const buf = term.buffer.active;
+    const line = buf.getLine(buf.length - 1);
+    const m = /size=(\d+)x(\d+) n=\d+ last=\w+ \$/.exec(line ? line.translateToString(true) : '');
+    const el = document.querySelector('#term .xterm-rows');
+    const first = el.children[0].getBoundingClientRect();
+    const last = el.children[term.rows - 1].getBoundingClientRect();
+    const vv = visualViewport;
+    return {rows: term.rows, cols: term.cols, grok: m ? m[1] + 'x' + m[2] : '',
+      top: document.documentElement.style.getPropertyValue('--vv-top'),
+      last: Math.round(last.top) + '-' + Math.round(last.bottom),
+      vis: Math.round(vv.offsetTop) + '-' + Math.round(vv.offsetTop + vv.height),
+      firstVisible: first.top >= vv.offsetTop - 1,
+      lastVisible: last.top >= vv.offsetTop - 1 && last.bottom <= vv.offsetTop + vv.height + 1,
+      inLayout: first.top >= -1 && last.bottom <= innerHeight + 1};
+  });
+}
+async function settleView(p, pred, ms) {
+  const end = Date.now() + ms;
+  let s = await view(p);
+  while (!pred(s) && Date.now() < end) { await wait(100); s = await view(p); }
+  return s;
+}
+async function keyboardZoomed(b) {
+  const K = 300;
+  const ctx = await b.newContext({...devices['Pixel 7']});
+  const out = {};
+  try {
+    const p = await ctx.newPage();
+    await p.addInitScript(fakeViewport);
+    await p.goto(url);
+    const r0 = (await settle(p, drawn, 30000)).rows;
+    const L = await p.evaluate(() => innerHeight);
+    // quiet: set the values the next real event reads, send no event.
+    const set = (vv, quiet) => p.evaluate(([vv, quiet]) => {
+      window.VV = vv;
+      if (quiet) return;
+      visualViewport.dispatchEvent(new Event('resize'));
+      visualViewport.dispatchEvent(new Event('scroll'));
+    }, [vv, !!quiet]);
+    await set({height: L - K, offsetTop: K});
+    out.open1 = await settleView(p, s => drawn(s) && s.rows < r0, 30000);
+    const rk = out.open1.rows;
+    // Zoom to 2 with the keyboard open; iOS keeps the view above the keyboard.
+    const cdp = await ctx.newCDPSession(p);
+    await set({height: (L - K) / 2, offsetTop: L - (L - K) / 2}, true);
+    await cdp.send('Emulation.setPageScaleFactor', {pageScaleFactor: 2});
+    await settleView(p, () => false, 0);
+    const end = Date.now() + 30000;
+    while (Date.now() < end && Math.abs(await p.evaluate(() => visualViewport.scale) - 2) > 0.01) await wait(50);
+    await set({height: (L - K) / 2, offsetTop: L - (L - K) / 2});
+    out.zoomed = await settleView(p, s => drawn(s) && s.rows === rk, 30000);
+    await set({height: L / 2, offsetTop: L / 2});
+    out.closed = await settleView(p, s => drawn(s) && s.rows === r0, 30000);
+    await set({height: L / 2, offsetTop: 0});
+    out.panTop = await settleView(p, drawn, 30000);
+    await set({height: L / 2, offsetTop: L / 2});
+    out.panBottom = await settleView(p, drawn, 30000);
+    await set({height: (L - K) / 2, offsetTop: L - (L - K) / 2});
+    out.open2 = await settleView(p, s => drawn(s) && s.rows === rk, 30000);
+    out.r0 = r0;
+  } finally { await ctx.close(); }
+  return out;
+}
 (async () => {
   const b = await chromium.launch({executablePath: chrome});
   const res = {};
@@ -80,6 +164,7 @@ async function zoom(p, cdp, scale) {
     res.unzoomed = await zoom(p, cdp, 1);
     res.after = await settle(p, s => drawn(s) && s.rows === res.turned.rows, 30000);
     await ctx.close();
+    res.kb = await keyboardZoomed(b);
   } finally { await b.close(); }
   console.log(JSON.stringify(res));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
@@ -102,6 +187,31 @@ def check(r):
             t["rows"], t["cols"], t["grok"] or "-", b["rows"], b["cols"]))
     if a["grok"] != t["grok"]:
         fails.append("after the zoom: grok %s, want %s" % (a["grok"], t["grok"]))
+    return fails + check_keyboard(r["kb"])
+
+
+def check_keyboard(k):
+    fails = []
+    rk = k["open1"]["rows"]
+    steps = (
+        ("keyboard open at scale 1", k["open1"], None, ("lastVisible", "firstVisible")),
+        ("zoomed to 2 with the keyboard open", k["zoomed"], rk, ("lastVisible", "inLayout")),
+        ("keyboard closed while zoomed", k["closed"], k["r0"], ("lastVisible", "inLayout")),
+        ("zoomed, panned to the top", k["panTop"], k["r0"], ("firstVisible", "inLayout")),
+        ("zoomed, panned to the bottom", k["panBottom"], k["r0"], ("lastVisible", "inLayout")),
+        ("keyboard opened while zoomed", k["open2"], rk, ("lastVisible", "inLayout")),
+    )
+    for name, s, rows, need in steps:
+        bad = [n for n in need if not s[n]]
+        if rows is not None and s["rows"] != rows:
+            bad.append("rows %s, want %s" % (s["rows"], rows))
+        if s["grok"] != "%sx%s" % (s["rows"], s["cols"]):
+            bad.append("grok %s, terminal %sx%s" % (s["grok"] or "-", s["rows"], s["cols"]))
+        if bad:
+            fails.append("%s: %s (last row y %s, visible y %s, --vv-top %s)" % (
+                name, ", ".join(bad), s["last"], s["vis"], s["top"]))
+    if not rk < k["r0"]:
+        fails.append("keyboard open at scale 1: rows %s, not fewer than %s" % (rk, k["r0"]))
     return fails
 
 
@@ -119,7 +229,7 @@ def main():
     for f in fails:
         print("FAIL pinch zoom fit: %s" % f)
     if not fails:
-        print("PASS pinch zoom fit: a page zoom keeps the terminal's rows and grok's size; a turn while zoomed refits")
+        print("PASS pinch zoom fit: a page zoom keeps the terminal's rows and grok's size; a turn, a keyboard and a pan while zoomed keep grok's input line in reach")
     return 1 if fails else 0
 
 
