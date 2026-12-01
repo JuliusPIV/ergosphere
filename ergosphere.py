@@ -341,29 +341,6 @@ def find_session(sid):
     return None
 
 
-# find_session() returns None both for a missing summary and for one that is
-# briefly unreadable.  Only a summary that is on disk but unreadable is worth
-# a retry, so a session that never saved is still called unsaved at once.
-SUMMARY_LOOKUP_TRIES = 3
-SUMMARY_LOOKUP_GAP = 0.5
-
-
-def summary_file_present(sid):
-    folder = session_dir_for(sid)
-    return folder is not None and os.path.isfile(os.path.join(folder, "summary.json"))
-
-
-def find_session_settled(sid):
-    for attempt in range(SUMMARY_LOOKUP_TRIES):
-        row = find_session(sid)
-        if row is not None or not summary_file_present(sid):
-            return row
-        if attempt == SUMMARY_LOOKUP_TRIES - 1:
-            return None
-        time.sleep(SUMMARY_LOOKUP_GAP)
-    return None
-
-
 def session_dir_for(sid):
     if not isinstance(sid, str) or not SID_RE.match(sid):
         return None
@@ -1920,7 +1897,7 @@ class Live:
         # grok has exited, so a missing summary will never appear: say so
         # instead of offering Resume (#44).  No lock held during the scan.
         try:
-            if find_session_settled(self.sid) is not None:
+            if find_session(self.sid) is not None:
                 return
             with self.lock:
                 self.unsaved = True
