@@ -1011,7 +1011,9 @@ remove_dev_files() {
     [[ -f "$DEST/$rel" && ! -L "$DEST/$rel" ]] || continue
     # An installer copy has the bytes of some release. Anything else at that
     # path (a user's own script, an edited file) is not ours to delete.
-    sha=$(sha_of "$DEST/$rel")
+    # An unreadable file cannot be matched, so it is left (set -e would
+    # otherwise stop the upgrade after install_files, #199 r2-1).
+    sha=$(sha_of "$DEST/$rel") || continue
     grep -qxF -- "$sha $rel" <<<"$known" || continue
     # A linked folder on the way would point the rm outside DEST.
     if [[ "$dir" != . && "$(realpath -- "$DEST/$dir")" != "$real/$dir" ]]; then continue; fi

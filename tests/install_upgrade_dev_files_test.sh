@@ -17,7 +17,9 @@
 #   4. a second rerun changes nothing;
 #   5. with .git in the install dir (a checkout) nothing is removed;
 #   6. in an install an old installer did not fill, a byte-identical copy the
-#      user put at a developer path is kept.
+#      user put at a developer path is kept;
+#   7. in an old install, an unreadable listed file is left and the upgrade
+#      finishes.
 #
 # Run: ERGOSPHERE_TEST_PORT=<spare port> bash tests/install_upgrade_dev_files_test.sh
 # No network, no git: the package is served from 127.0.0.1 and grok is a stub
@@ -160,4 +162,17 @@ rmdir -- "$app/.git"
 out=$(run_install "$repo/install.sh")
 if [[ -f "$app/tests/run_all.sh" && "$out" != *"install: removed"* ]]; then ok "user's copy of tests/run_all.sh kept in a cleaned install"
 else bad "user's copy of tests/run_all.sh removed from a cleaned install"; fi
+
+# 7. An unreadable listed file in an old install is left; the upgrade finishes.
+out=$(run_install "$work/old-install.sh")
+locked=$(grep -vE '^(docs/|install\.sh$)' <<<"$removable" | sed '/^$/d' | head -n 1)
+chmod 000 "$app/$locked"
+if [[ -r "$app/$locked" ]]; then ok "unreadable listed file: skipped (this user reads mode 000 files)"
+else
+  out=$(run_install "$repo/install.sh"); rc=$?
+  chmod 644 "$app/$locked"
+  if [[ "$rc" -eq 0 && -f "$app/$locked" && "$out" == *"install: removed old developer file"* ]]; then
+    ok "unreadable $locked left, the rest removed, upgrade finished"
+  else bad "unreadable $locked: upgrade exit $rc, file $([[ -f "$app/$locked" ]] && echo kept || echo removed)"; fi
+fi
 exit "$fail"
