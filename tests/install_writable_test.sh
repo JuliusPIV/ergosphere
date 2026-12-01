@@ -37,13 +37,13 @@ tar -czf "$work/www/good.tar.gz" -C "$work/pkg" ergosphere-test
 printf '#!/bin/sh\necho "grok 0.0.0-test"\n' >"$work/bin/grok"
 chmod +x "$work/bin/grok"
 # fake_free DIR SH: writes DIR/python3, which answers the installer's free-space
-# question (the call that names statvfs) with the KiB the sh snippet SH puts in
-# $a; $p is the path asked about. Every other call runs the real python3.
+# question (free_kib, the call that names f_bavail) with the KiB the sh snippet
+# SH puts in $a; $p is the path asked about. Every other call runs the real python3.
 realpy=$(command -v python3)
 fake_free() {
   mkdir -p "$1"
   # shellcheck disable=SC2016  # $* and $p are expanded by the stub
-  printf '#!/bin/sh\ncase "$*" in *statvfs*) ;; *) exec %s "$@" ;; esac\nfor p; do :; done\n%s\necho "$a"\n' "$realpy" "$2" >"$1/python3"
+  printf '#!/bin/sh\ncase "$*" in *f_bavail*) ;; *) exec %s "$@" ;; esac\nfor p; do :; done\n%s\necho "$a"\n' "$realpy" "$2" >"$1/python3"
   chmod +x "$1/python3"
 }
 # A full disk without root: 1 KiB free on every filesystem.
@@ -259,6 +259,24 @@ if [[ "$rc" -eq 0 && "$out" == *"ready: checks passed"* ]]; then
   ok "read-only tests/ folder, developer files skipped: --check passes"
 else
   bad "read-only tests/ folder: rc $rc, want --check to pass (install_files skips tests/)"
+  printf '%s\n' "$out" | tail -n 8
+fi
+
+# A stale vendor/xterm.js.part from an earlier failed copy (review finding on
+# PR 197). cp truncates it before writing the new copy, which frees its blocks,
+# so a .part twice the size of the copy covers the copy even with 4 KiB free.
+h="$work/stalepart"
+mkdir -p "$h/app" "$h/state" "$work/dfpart"
+cp -p "$d/ergosphere.py" "$d/LICENSE" "$h/app/"
+cp -rp "$d/vendor" "$h/app/"
+echo "/* older release */" >>"$h/app/vendor/xterm.js"
+cat "$d/vendor/xterm.js" "$d/vendor/xterm.js" >"$h/app/vendor/xterm.js.part"
+fake_free "$work/dfpart" 'a=4'
+out=$(inst "$h" "$h/state/ergosphere.json" "$work/dfpart" --check); rc=$?
+if [[ "$rc" -eq 0 && "$out" == *"ready: checks passed"* ]]; then
+  ok "stale xterm.js.part twice the copy's size, 4 KiB free: --check passes"
+else
+  bad "stale .part: rc $rc, want --check to count the .part cp truncates"
   printf '%s\n' "$out" | tail -n 8
 fi
 

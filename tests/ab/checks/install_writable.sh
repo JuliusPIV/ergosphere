@@ -30,10 +30,10 @@ pids+=($!)
 for _ in $(seq 100); do [ -s "$w/www.port" ] && break; sleep 0.1; done
 url="http://127.0.0.1:$(cat "$w/www.port")/src.tar.gz"
 
-# A full disk: python3 answers B's free-space question (the call that names
-# statvfs) with 1 KiB; every other call runs the real python3.
+# A full disk: python3 answers B's free-space question (free_kib, the call that
+# names f_bavail) with 1 KiB; every other call runs the real python3.
 # shellcheck disable=SC2016  # $* is expanded by the stub
-printf '#!/bin/sh\ncase "$*" in *statvfs*) echo 1; exit 0 ;; esac\nexec %s "$@"\n' "$(command -v python3)" >"$w/full/python3"
+printf '#!/bin/sh\ncase "$*" in *f_bavail*) echo 1; exit 0 ;; esac\nexec %s "$@"\n' "$(command -v python3)" >"$w/full/python3"
 chmod +x "$w/full/python3"
 # A host without stat: links to every command on PATH except stat.
 IFS=: read -r -a path_dirs <<<"$PATH"

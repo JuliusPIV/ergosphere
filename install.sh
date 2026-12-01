@@ -868,14 +868,18 @@ print(s.f_bavail * s.f_frsize // 1024)' "$1" 2>/dev/null </dev/null || true
 }
 
 # file_kib DIR SRC DEST: prints the device of DIR (symlinks followed: a
-# symlinked vendor/ reports its target's filesystem, the one the copy uses),
-# then the KiB a copy of SRC and of DEST take (4 KiB blocks, rounded up; 0 when
-# DEST is missing). One python3 call per file, not stat: see free_kib.
+# symlinked vendor/ reports its target's filesystem, the one the copy uses);
+# the KiB a copy of SRC takes there (rounded up to DIR's fragment size); and
+# the KiB DEST and DEST.part hold now (their allocated blocks; 0 when missing
+# or DEST is empty). One python3 call per file, not stat: see free_kib.
 file_kib() {
   "$PYTHON" -I -c 'import os, sys
-def kib(p):
-    return 4 * ((os.stat(p).st_size + 4095) // 4096) if os.path.exists(p) else 0
-print(os.stat(sys.argv[1]).st_dev, kib(sys.argv[2]), kib(sys.argv[3]))' "$@" 2>/dev/null </dev/null || true
+d, src, dst = sys.argv[1:4]
+fr = os.statvfs(d).f_frsize or 4096
+def held(p):
+    return os.stat(p).st_blocks * 512 // 1024 if p and os.path.isfile(p) else 0
+copy = -(-os.stat(src).st_size // fr) * fr
+print(os.stat(d).st_dev, -(-copy // 1024), held(dst), held(dst + ".part" if dst else ""))' "$@" 2>/dev/null </dev/null || true
 }
 
 # Developer files in the release archive; the server never reads them (#97).
@@ -893,7 +897,7 @@ is_dev_file() {
 # a full disk stops at the gate instead of after half the files are replaced.
 # CFG_RESULT is cfg_py's answer for the candidate config: wrote or kept.
 check_writes() {
-  local rel dir up dev new old k free cfg_dir cfg_need dirs=() bad=()
+  local rel dir up dev new old part k free cfg_dir cfg_need dirs=() bad=()
   # Per filesystem (st_dev): running net growth, peak need, and a path to ask for its free space.
   # A symlinked folder such as vendor/ can sit on another disk than DEST.
   local -A net=() need=() fs_path=() seen=()
@@ -906,16 +910,19 @@ check_writes() {
     # which frees the old one. So the peak is the top of the running total in
     # the same order: earlier files' net growth plus this copy. The sum of all
     # new sizes would refuse an upgrade that replaces the files one at a time.
+    # A stale .part from an earlier failed run is truncated by cp before the
+    # copy is written, so its blocks are free again before the copy needs them.
     dir="$DEST/$rel"
     existing_up "${dir%/*}"; up=$UP
-    read -r dev new old < <(file_kib "$up" "$SRC/$rel" "$DEST/$rel") || true
-    if [[ ! "${dev:-}" =~ ^[0-9]+$ || ! "${new:-}" =~ ^[0-9]+$ || ! "${old:-}" =~ ^[0-9]+$ ]]; then
+    read -r dev new old part < <(file_kib "$up" "$SRC/$rel" "$DEST/$rel") || true
+    if [[ ! "${dev:-}" =~ ^[0-9]+$ || ! "${new:-}" =~ ^[0-9]+$ || ! "${old:-}" =~ ^[0-9]+$ || ! "${part:-}" =~ ^[0-9]+$ ]]; then
       row invalid space "could not read the size of $SRC/$rel"
       return 0
     fi
     fs_path[$dev]=${fs_path[$dev]:-$up}
-    if (( ${net[$dev]:-0} + new > ${need[$dev]:-0} )); then need[$dev]=$(( ${net[$dev]:-0} + new )); fi
-    net[$dev]=$(( ${net[$dev]:-0} + new - old ))
+    net[$dev]=$(( ${net[$dev]:-0} - part ))
+    if (( net[$dev] + new > ${need[$dev]:-0} )); then need[$dev]=$(( net[$dev] + new )); fi
+    net[$dev]=$(( net[$dev] + new - old ))
     dirs+=("${dir%/*}")
   done < <(cd "$SRC" && find . -type f -print0 | sort -z)
   for dir in ${dirs[@]+"${dirs[@]}"}; do
