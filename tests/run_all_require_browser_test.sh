@@ -40,16 +40,19 @@ if (cd "$tmp" && env -u NODE_PATH ERGO_CHROME=/nonexistent/chrome PATH="$tmp/bin
   tail -3 "$tmp/out"; fail=1
 fi
 # No Chrome on PATH and no ERGO_CHROME/AB_CHROME: the browser tests use
-# /usr/bin/google-chrome, so on a host that has it the gate must pass.
-if [ -x /usr/bin/google-chrome ] && (cd "$tmp" && env -u NODE_PATH -u ERGO_CHROME -u AB_CHROME \
-    PATH="$tmp/bin" bash tests/run_all.sh) 2>&1 | grep -q '^run_all: playwright path: /'; then
+# /usr/bin/google-chrome, so on a host that has it (and node that loads
+# playwright from the path run_all finds) the gate must pass.
+pw=$( (cd "$tmp" && env -u NODE_PATH -u ERGO_CHROME -u AB_CHROME PATH="$tmp/bin" \
+  bash tests/run_all.sh) 2>&1 | sed -n 's/^run_all: playwright path: \(\/[^;]*\);.*/\1/p')
+if [ -x /usr/bin/google-chrome ] && [ -n "$pw" ] && [ -x "$tmp/bin/node" ] &&
+    env NODE_PATH="$pw" PATH="$tmp/bin" node -e 'require("playwright")' >/dev/null 2>&1; then
   if ! (cd "$tmp" && env -u NODE_PATH -u ERGO_CHROME -u AB_CHROME PATH="$tmp/bin" \
       bash tests/run_all.sh --require-browser) >"$tmp/out" 2>&1; then
     echo "FAIL: --require-browser failed although the browser tests would use /usr/bin/google-chrome:"
     tail -3 "$tmp/out"; fail=1
   fi
 else
-  echo "note: no /usr/bin/google-chrome or playwright here; fallback case not checked"
+  echo "note: no /usr/bin/google-chrome, or no node that loads playwright here; fallback case not checked"
 fi
 [ "$fail" -eq 0 ] || exit 1
 echo "PASS: --require-browser and TEST_CMD fail with Chrome hidden; plain run_all still passes"
