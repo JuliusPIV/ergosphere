@@ -391,13 +391,16 @@ def summary(apath, bpath):
     if "unavailable" in b or "unavailable" in a:
         # Same allowance as run.sh's browser gate: no browser is not a failed check.
         why = b.get("unavailable") or a.get("unavailable")
-        if os.environ.get("AB_NO_BROWSER") == "1":
+        if os.environ.get("AB_NO_BROWSER") != "1":
+            lines.append("BROWSER CHECKS DID NOT RUN: %s" % why)
+            print("\n".join(lines))
+            return 1
+        if "unavailable" in b:
             lines.append("WARNING: browser checks did not run (%s); allowed by AB_NO_BROWSER=1" % why)
             print("\n".join(lines))
             return 0
-        lines.append("BROWSER CHECKS DID NOT RUN: %s" % why)
-        print("\n".join(lines))
-        return 1
+        # Only A had no browser: B's own results still decide.
+        lines.append("WARNING: browser checks did not run on A (%s); allowed by AB_NO_BROWSER=1" % why)
     lines.append("%-20s %-*s %-*s %s" % ("check", width, "A", width, "B", "same"))
     failed = []
     for name in ORDER:

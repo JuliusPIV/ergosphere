@@ -21,4 +21,18 @@ if [ "$rc_allowed" -ne 0 ]; then
   echo "FAIL: held summary rc=$rc_allowed with AB_NO_BROWSER=1 when browser checks did not run"
   exit 1
 fi
-echo "ok: held summary honors AB_NO_BROWSER=1 for unavailable browser checks"
+# Only B's browser decides the skip: A unavailable must not hide B's results.
+printf '%s\n' '{"checks": {"load_no_quit": {"ok": false, "value": "Quit shown"}}}' >"$work/Bfail.json"
+AB_NO_BROWSER=1 python3 -B "$repo/tests/ab/held_quit.py" summary "$work/A.json" "$work/Bfail.json" >/dev/null 2>&1
+rc_bfail=$?
+AB_NO_BROWSER=1 python3 -B "$repo/tests/ab/held_quit.py" summary "$work/A.json" "$work/none.json" >/dev/null 2>&1
+rc_bnone=$?
+if [ "$rc_bfail" -eq 0 ]; then
+  echo "FAIL: held summary passed a failing B because A's browser was unavailable"
+  exit 1
+fi
+if [ "$rc_bnone" -eq 0 ]; then
+  echo "FAIL: held summary passed a missing B result because A's browser was unavailable"
+  exit 1
+fi
+echo "ok: held summary honors AB_NO_BROWSER=1 for unavailable browser checks, and only for B"
