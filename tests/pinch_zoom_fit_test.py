@@ -37,6 +37,9 @@ PINCH_JS = r"""
 const {chromium, devices} = require('playwright');
 const [url, chrome] = process.argv.slice(1);
 const wait = ms => new Promise(r => setTimeout(r, ms));
+// A refit and grok's redraw take well under a second; a broken page must
+// fail inside the 120 s the harness gives the whole browser run.
+const WAIT = 8000;
 async function state(p) {
   return p.evaluate(() => {
     const buf = term.buffer.active;
@@ -120,7 +123,7 @@ async function keyboardZoomed(b) {
       visualViewport.dispatchEvent(new Event('scroll'));
     }, [vv, !!quiet]);
     await set({height: L - K, offsetTop: K});
-    out.open1 = await settleView(p, s => drawn(s) && s.rows < r0, 30000);
+    out.open1 = await settleView(p, s => drawn(s) && s.rows < r0, WAIT);
     const rk = out.open1.rows;
     // Zoom to 2 with the keyboard open; iOS keeps the view above the keyboard.
     const cdp = await ctx.newCDPSession(p);
@@ -130,15 +133,15 @@ async function keyboardZoomed(b) {
     const end = Date.now() + 30000;
     while (Date.now() < end && Math.abs(await p.evaluate(() => visualViewport.scale) - 2) > 0.01) await wait(50);
     await set({height: (L - K) / 2, offsetTop: L - (L - K) / 2});
-    out.zoomed = await settleView(p, s => drawn(s) && s.rows === rk, 30000);
+    out.zoomed = await settleView(p, s => drawn(s) && s.rows === rk, WAIT);
     await set({height: L / 2, offsetTop: L / 2});
-    out.closed = await settleView(p, s => drawn(s) && s.rows === r0, 30000);
+    out.closed = await settleView(p, s => drawn(s) && s.rows === r0, WAIT);
     await set({height: L / 2, offsetTop: 0});
-    out.panTop = await settleView(p, drawn, 30000);
+    out.panTop = await settleView(p, drawn, WAIT);
     await set({height: L / 2, offsetTop: L / 2});
-    out.panBottom = await settleView(p, drawn, 30000);
+    out.panBottom = await settleView(p, drawn, WAIT);
     await set({height: (L - K) / 2, offsetTop: L - (L - K) / 2});
-    out.open2 = await settleView(p, s => drawn(s) && s.rows === rk, 30000);
+    out.open2 = await settleView(p, s => drawn(s) && s.rows === rk, WAIT);
     out.r0 = r0;
   } finally { await ctx.close(); }
   return out;
@@ -160,9 +163,9 @@ async function keyboardZoomed(b) {
     // Turn the phone while zoomed: the layout becomes landscape.
     const vp = p.viewportSize();
     await p.setViewportSize({width: vp.height, height: vp.width});
-    res.turned = await settle(p, s => drawn(s) && s.rows !== res.before.rows, 30000);
+    res.turned = await settle(p, s => drawn(s) && s.rows !== res.before.rows, WAIT);
     res.unzoomed = await zoom(p, cdp, 1);
-    res.after = await settle(p, s => drawn(s) && s.rows === res.turned.rows, 30000);
+    res.after = await settle(p, s => drawn(s) && s.rows === res.turned.rows, WAIT);
     await ctx.close();
     res.kb = await keyboardZoomed(b);
   } finally { await b.close(); }
