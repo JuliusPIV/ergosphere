@@ -2,7 +2,7 @@
 
   python3 -B unsaved.py run <code-dir> <port> <work-dir>  -> JSON checks on stdout
   python3 -B unsaved.py summary <A-json> <B-json>         -> table on stdout;
-                                                             exit 1 when a check passes on A and fails on B,
+                                                             exit 1 when a check fails on B,
                                                              or the browser checks did not run on B
   python3 -B unsaved.py grok <grok args...>               (the stand-in grok, used by run)
 
@@ -228,21 +228,25 @@ def summary(apath, bpath):
         lines.append("BROWSER CHECKS DID NOT RUN (A: %s; B: %s)" % (why(a)[:120], why(b)[:120]))
     lines.append("%-22s %-*s %-*s %s" % ("check", width, "A", width, "B", "same"))
     ca_all, cb_all = a.get("checks") or {}, b.get("checks") or {}
-    regress = []
+    regress, bfail = [], []
     for name in ORDER:
         ca = ca_all.get(name) or {"ok": False, "value": "not run"}
         cb = cb_all.get(name) or {"ok": False, "value": "not run"}
         cell = lambda c: ("%s %s" % ("PASS" if c["ok"] else "FAIL", c["value"]))[:width]
         if ca["ok"] and not cb["ok"]:
             regress.append(name)
+        if not cb["ok"]:
+            bfail.append(name)
         lines.append("%-22s %-*s %-*s %s" % (name, width, cell(ca), width, cell(cb), "yes" if ca == cb else "NO"))
     broken = not b.get("browser") and not b.get("unavailable")
     if regress:
         lines.append("REGRESSION: passes on A, fails on B: %s" % ", ".join(regress))
+    if bfail:
+        lines.append("FAILS ON B: %s" % ", ".join(bfail))
     if broken:
         lines.append("BROWSER FAILURE: %s" % str(b.get("error") or "no result")[:200])
     print("\n".join(lines))
-    return 1 if regress or broken else 0
+    return 1 if regress or bfail or broken else 0
 
 
 def main(argv):

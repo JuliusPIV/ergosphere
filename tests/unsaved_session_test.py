@@ -15,6 +15,10 @@ Cases (one fresh session id each), with the interleaving each covers:
   half       grok died while writing summary.json (failure mid-way)
   resumes    two /resume requests at once: both unsaved, no grok started
   slowscan   a slow sessions-folder scan at exit holds no lock
+  hungexit   a hung scan at exit (stalled mount) still frees the session and
+             sends Ended; unsaved follows once the scan answers
+  hungstop   a hung scan during the server stop: kill_all still stops every
+             grok and returns
   starting   /chat while the new session is still spawning waits for it,
              never says unsaved
 
@@ -130,6 +134,11 @@ class Tab:
                     return msg
         return None
 
+    def unsaved(self):
+        # Ended goes out at once; "unsaved" may follow in a second ended frame.
+        with self.lock:
+            return any(m.get("type") == "ended" and m.get("unsaved") is True for m in self.texts)
+
     def send_text(self, text):
         data = text.encode()
         mask = os.urandom(4)
@@ -203,8 +212,10 @@ class Case:
 
 def expect_unsaved_after(c, tab):
     msg = c.ended(tab)
-    if not isinstance(msg, dict) or msg.get("unsaved") is not True:
-        return "ended frame does not say unsaved: %r" % (msg,)
+    if not isinstance(msg, dict):
+        return msg
+    if not wait_for(tab.unsaved):
+        return "no ended frame says unsaved: %r" % tab.texts
     if not c.gone():
         return "grok still in LIVE"
     got = chat_unsaved(c.port, c.sid)
@@ -232,6 +243,11 @@ def case_saved(c):
         return "a saved session's ended frame: %r" % (msg,)
     if not c.gone():
         return "grok still in LIVE"
+    if not wait_for(lambda: c.live.scan is not None):
+        return "no summary scan after the exit"
+    c.live.scan.join(WAIT)
+    if c.live.scan.is_alive() or tab.unsaved():
+        return "a saved session got an unsaved ended frame: %r" % tab.texts
     got = chat_unsaved(c.port, c.sid)
     if got != "Ended":
         return "a saved session's /chat shows %s, not Ended" % got
@@ -278,9 +294,8 @@ def case_tabs(c):
     fail = expect_unsaved_after(c, one)
     if fail:
         return "tab 1: " + fail
-    msg = c.ended(two)
-    if not isinstance(msg, dict) or msg.get("unsaved") is not True:
-        return "tab 2's ended frame does not say unsaved: %r" % (msg,)
+    if not wait_for(two.unsaved):
+        return "tab 2's ended frames do not say unsaved: %r" % two.texts
     # A tab that attached after the ended frame went out gets it again.
     late = json.loads(c.live._ended_frame())
     if late.get("unsaved") is not True:
@@ -354,6 +369,68 @@ def case_slowscan(c):
     return expect_unsaved_after(c, tab)
 
 
+def blocked_scan(erg, sids):
+    """Make find_session hang for sids (a sessions folder on a stalled mount)."""
+    real = erg.find_session
+    inside, release = threading.Event(), threading.Event()
+
+    def slow(sid):
+        if sid in sids:
+            inside.set()
+            release.wait(WAIT * 3)
+        return real(sid)
+
+    erg.find_session = slow
+    return real, inside, release
+
+
+def case_hungexit(c):
+    # grok exits while the summary scan hangs: the session is still cleaned up
+    # (LIVE entry gone, master closed) and the tab still sees Ended at once;
+    # unsaved follows once the scan answers.
+    live = c.start()
+    tab = c.tab()
+    real, inside, release = blocked_scan(c.erg, {c.sid})
+    try:
+        c.tell("exit")
+        if not inside.wait(WAIT):
+            return "the exit never looked for the summary"
+        if not c.gone():
+            return "a hung summary scan keeps the exited grok in LIVE"
+        if not wait_for(lambda: live.master == -1):
+            return "a hung summary scan keeps the exited grok's PTY master open"
+        if not wait_for(lambda: tab.frame("ended")):
+            return "a hung summary scan keeps the Ended frame from the tab: %r" % tab.texts
+    finally:
+        release.set()
+        c.erg.find_session = real
+    return expect_unsaved_after(c, tab)
+
+
+def case_hungstop(c):
+    # The server stops (kill_all) with two groks while the summary scan hangs:
+    # kill_all still stops both and returns.
+    other = Case(c.erg, c.port)
+    one, two = c.start(), other.start()
+    real, inside, release = blocked_scan(c.erg, {c.sid, other.sid})
+    stopper = threading.Thread(target=c.erg.kill_all, daemon=True)
+    try:
+        stopper.start()
+        stopper.join(WAIT)
+        if stopper.is_alive():
+            return "kill_all hangs on a hung summary scan"
+        for live in (one, two):
+            if live.proc.poll() is None:
+                return "kill_all left a grok running behind a hung summary scan"
+    finally:
+        release.set()
+        c.erg.find_session = real
+        stopper.join(WAIT)
+    if c.erg.running_sessions() != 0:
+        return "after the server stop, %d session(s) still count as running" % c.erg.running_sessions()
+    return None
+
+
 def case_starting(c):
     real = c.erg.spawn_grok
     spawning, release = threading.Event(), threading.Event()
@@ -388,7 +465,8 @@ def case_starting(c):
 
 CASES = [("exit", case_exit), ("saved", case_saved), ("quit", case_quit), ("stop", case_stop),
          ("tabs", case_tabs), ("half", case_half), ("resumes", case_resumes),
-         ("slowscan", case_slowscan), ("starting", case_starting)]
+         ("slowscan", case_slowscan), ("hungexit", case_hungexit), ("hungstop", case_hungstop),
+         ("starting", case_starting)]
 
 
 def main():
