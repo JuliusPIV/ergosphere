@@ -6639,21 +6639,29 @@ def restart_self(old_bind, old_port):
     # lands before execve ends the process instead of being lost in the exec.
     # signal.signal runs a handler still pending first; the wakeup fd catches
     # a signal the C-level handler took between that check and the switch.
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
-    old_wake = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    # No free descriptor (EMFILE) must not cost the restart: switch without it.
+    try:
+        wake_r, wake_w = os.pipe()
+    except OSError:
+        wake_r = wake_w = -1
+    if wake_w >= 0:
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        old_wake = signal.set_wakeup_fd(wake_w)
     try:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.signal(signal.SIGINT, signal.SIG_DFL)
     finally:
-        signal.set_wakeup_fd(old_wake)
-    try:
-        caught = os.read(wake_r, 64)
-    except BlockingIOError:
-        caught = b""
-    os.close(wake_r)
-    os.close(wake_w)
+        if wake_w >= 0:
+            signal.set_wakeup_fd(old_wake)
+    caught = b""
+    if wake_r >= 0:
+        try:
+            caught = os.read(wake_r, 64)
+        except BlockingIOError:
+            pass
+        os.close(wake_r)
+        os.close(wake_w)
     if STOP_SIGNALED or caught:
         print("restart: stop signal received; exiting instead", flush=True)
         return 0

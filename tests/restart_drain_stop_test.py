@@ -13,12 +13,15 @@ never a sleep:
               to the wakeup fd
   execve    - right at execve, in a child process: it must die by the signal
   none      - no signal: the restart still execs (no regression)
+  emfile    - no signal and no free descriptor for the wakeup pipe: still execs
+  emfile_drain - no free descriptor, signal inside drain_log: still stops
 signal in serve_forever, kill_all and server_close: tests/restart_stop_test.py.
 
 Run: python3 -B tests/restart_drain_stop_test.py
 Stdlib only, no network: `serve` runs with a fake listener and execve stubbed.
 """
 import argparse
+import errno
 import importlib.util
 import os
 import signal
@@ -86,7 +89,7 @@ def check(signum, where):
 
     def hooked_drain(*a, **k):
         # Once: start_log_writer also registers drain_log with atexit.
-        if where in ("drain", "drain2") and not fired:
+        if where in ("drain", "drain2", "emfile_drain") and not fired:
             fire(2 if where == "drain2" else 1)
         return real_drain(*a, **k)
 
@@ -107,16 +110,24 @@ def check(signum, where):
             if not name.startswith("__"):
                 setattr(erg.signal, name, getattr(signal, name))
         erg.signal.signal = hooked_signal
-    real_execve = os.execve
+    real_execve, real_pipe = os.execve, os.pipe
     os.execve = lambda *a: execs.append(a[0])
+    if where.startswith("emfile"):
+        def no_fds():
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+        os.pipe = no_fds
     try:
-        rc = run_serve(erg)
+        try:
+            rc = run_serve(erg)
+        except OSError as exc:
+            return ["%s at %s: serve raised %r" % (signal.Signals(signum).name, where, exc)]
     finally:
-        os.execve = real_execve
+        os.execve, os.pipe = real_execve, real_pipe
     name = "%s at %s" % (signal.Signals(signum).name, where)
-    if where == "none":
+    if where in ("none", "emfile"):
         if not execs:
-            return ["no signal: the restart did not exec (rc %r)" % (rc,)]
+            return ["no signal (%s): the restart did not exec (rc %r)" % (where, rc)]
         return []
     if not fired:
         return ["%s: the hook never ran (no signal sent), so the window is not guarded" % name]
@@ -160,9 +171,9 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "child":
         child(signal.Signals(int(sys.argv[2])))
         return 99
-    failures = check(signal.SIGTERM, "none")
+    failures = check(signal.SIGTERM, "none") + check(signal.SIGTERM, "emfile")
     for signum in (signal.SIGTERM, signal.SIGINT):
-        for where in ("print", "drain", "drain2", "switch"):
+        for where in ("print", "drain", "drain2", "switch", "emfile_drain"):
             failures += check(signum, where)
         failures += check_execve(signum)
     for failure in failures:
