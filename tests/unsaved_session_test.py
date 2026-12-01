@@ -12,7 +12,9 @@ Cases (one fresh session id each), with the interleaving each covers:
   stop       the server stops (kill_all, SIGTERM and Settings restart path);
              afterwards nothing counts as running
   tabs       two tabs attached, and a late attach after the ended frame
-  half       grok died while writing summary.json (failure mid-way)
+  half       grok died while writing summary.json (failure mid-way): it saved
+             something, so not unsaved
+  scanerror  the sessions folder cannot be listed at exit: not unsaved
   resumes    two /resume requests at once: both unsaved, no grok started
   slowscan   a slow sessions-folder scan at exit holds no lock
   hungexit   a hung scan at exit (stalled mount) still frees the session and
@@ -306,11 +308,56 @@ def case_tabs(c):
     return None
 
 
+def expect_not_unsaved_after(c, tab):
+    # Ended, and the summary scan finished without calling the session unsaved:
+    # when it cannot tell, the page keeps Resume (#44 review).
+    msg = c.ended(tab)
+    if not isinstance(msg, dict):
+        return msg
+    if not c.gone():
+        return "grok still in LIVE"
+    if not wait_for(lambda: c.live.scan is not None):
+        return "no summary scan after the exit"
+    c.live.scan.join(WAIT)
+    if c.live.scan.is_alive() or tab.unsaved():
+        return "an ended frame says unsaved: %r" % tab.texts
+    got = chat_unsaved(c.port, c.sid)
+    if got == "unsaved":
+        return "reloaded /chat says unsaved"
+    code, body = resume(c.erg, c.sid)
+    if body.get("unsaved") is True:
+        return "/resume answered %s %r" % (code, body)
+    return None
+
+
 def case_half(c):
+    # A summary.json that is there but cannot be parsed: grok did save
+    # something, so do not claim it never did.
     c.start()
     tab = c.tab()
     c.tell("half")
-    return expect_unsaved_after(c, tab)
+    return expect_not_unsaved_after(c, tab)
+
+
+def case_scanerror(c):
+    # The sessions folder cannot be listed (EIO, permissions) when grok exits:
+    # that is no proof the session was never saved.
+    c.start()
+    tab = c.tab()
+    root = os.path.join(TMP, ".grok", "sessions")
+    real = os.scandir
+
+    def broken(path=".", *a, **k):
+        if os.fspath(path).rstrip("/") == root:
+            raise PermissionError(13, "Permission denied", root)
+        return real(path, *a, **k)
+
+    c.erg.os.scandir = broken
+    try:
+        c.tell("exit")
+        return expect_not_unsaved_after(c, tab)
+    finally:
+        c.erg.os.scandir = real
 
 
 def case_resumes(c):
@@ -345,7 +392,7 @@ def case_resumes(c):
 def case_slowscan(c):
     live = c.start()
     tab = c.tab()
-    real = c.erg.find_session
+    real = c.erg.summary_state
     inside, release = threading.Event(), threading.Event()
 
     def slow(sid):
@@ -354,7 +401,7 @@ def case_slowscan(c):
             release.wait(WAIT)
         return real(sid)
 
-    c.erg.find_session = slow
+    c.erg.summary_state = slow
     try:
         c.tell("exit")
         if not inside.wait(WAIT):
@@ -368,13 +415,13 @@ def case_slowscan(c):
         c.erg.session_state(c.sid, with_turn=False)
     finally:
         release.set()
-        c.erg.find_session = real
+        c.erg.summary_state = real
     return expect_unsaved_after(c, tab)
 
 
 def blocked_scan(erg, sids):
-    """Make find_session hang for sids (a sessions folder on a stalled mount)."""
-    real = erg.find_session
+    """Make summary_state hang for sids (a sessions folder on a stalled mount)."""
+    real = erg.summary_state
     inside, release = threading.Event(), threading.Event()
 
     def slow(sid):
@@ -383,7 +430,7 @@ def blocked_scan(erg, sids):
             release.wait(WAIT * 3)
         return real(sid)
 
-    erg.find_session = slow
+    erg.summary_state = slow
     return real, inside, release
 
 
@@ -406,7 +453,7 @@ def case_hungexit(c):
             return "a hung summary scan keeps the Ended frame from the tab: %r" % tab.texts
     finally:
         release.set()
-        c.erg.find_session = real
+        c.erg.summary_state = real
     return expect_unsaved_after(c, tab)
 
 
@@ -427,7 +474,7 @@ def case_hungstop(c):
                 return "kill_all left a grok running behind a hung summary scan"
     finally:
         release.set()
-        c.erg.find_session = real
+        c.erg.summary_state = real
         stopper.join(WAIT)
     if c.erg.running_sessions() != 0:
         return "after the server stop, %d session(s) still count as running" % c.erg.running_sessions()
@@ -463,9 +510,9 @@ def case_startfail(c):
 def case_scancap(c):
     cap = 4
     release = threading.Event()
-    real = c.erg.find_session
+    real = c.erg.summary_state
     lives = [c.erg.Live("cap-%d" % i, None, -1, TMP) for i in range(20)]
-    c.erg.find_session = lambda _sid: release.wait(WAIT) or None
+    c.erg.summary_state = lambda _sid: release.wait(WAIT) and "error"
     before = threading.active_count()
     try:
         for live in lives:
@@ -476,7 +523,7 @@ def case_scancap(c):
                 len(lives), added, cap)
     finally:
         release.set()
-        c.erg.find_session = real
+        c.erg.summary_state = real
         for live in lives:
             if live.scan is not None:
                 live.scan.join(WAIT)
@@ -516,7 +563,7 @@ def case_starting(c):
 
 
 CASES = [("exit", case_exit), ("saved", case_saved), ("quit", case_quit), ("stop", case_stop),
-         ("tabs", case_tabs), ("half", case_half), ("resumes", case_resumes),
+         ("tabs", case_tabs), ("half", case_half), ("scanerror", case_scanerror), ("resumes", case_resumes),
          ("slowscan", case_slowscan), ("hungexit", case_hungexit), ("hungstop", case_hungstop),
          ("startfail", case_startfail), ("scancap", case_scancap), ("starting", case_starting)]
 

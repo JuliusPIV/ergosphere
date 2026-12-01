@@ -341,6 +341,32 @@ def find_session(sid):
     return None
 
 
+def summary_state(sid):
+    # "missing": the sessions folder was listed and no group has this
+    # session's summary.json, so grok never saved it (#44).  "found": a
+    # summary.json is there (readable or not).  "error": the lookup failed,
+    # which proves nothing: callers keep Resume instead of saying unsaved.
+    if not isinstance(sid, str) or not SID_RE.match(sid):
+        return "missing"
+    try:
+        groups = list(os.scandir(sessions_root()))
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "error"
+    for group in groups:
+        try:
+            if not group.is_dir(follow_symlinks=False):
+                continue
+            os.stat(os.path.join(group.path, sid, "summary.json"))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "error"
+        return "found"
+    return "missing"
+
+
 def session_dir_for(sid):
     if not isinstance(sid, str) or not SID_RE.match(sid):
         return None
@@ -1897,7 +1923,7 @@ class Live:
         # grok has exited, so a missing summary will never appear: say so
         # instead of offering Resume (#44).  No lock held during the scan.
         try:
-            if find_session(self.sid) is not None:
+            if summary_state(self.sid) != "missing":
                 return
             with self.lock:
                 self.unsaved = True
@@ -2402,7 +2428,11 @@ def resume_reply(sid, cols=80, rows=24):
                       "error": "session is already running"})
     row = find_session(sid)
     if row is None:
-        return (404, UNSAVED_REPLY)
+        if summary_state(sid) == "missing":
+            return (404, UNSAVED_REPLY)
+        # A summary that cannot be read now, or a sessions folder that cannot
+        # be listed: no proof it was never saved, so a later Resume may work.
+        return (404, {"ok": False, "error": "unknown session"})
     cwd = row.get("cwd")
     # Also a folder deleted after session_state looked.
     if folder_missing(cwd):
@@ -5546,7 +5576,8 @@ class Handler(BaseHTTPRequestHandler):
             gone = ""
             if state["state"] == "folder-missing" and isinstance(saved, dict):
                 gone = folder_missing_text(saved.get("cwd"))
-            unsaved = saved is None and state["state"] == "stopped" and not running and not holder
+            unsaved = (saved is None and state["state"] == "stopped" and not running and not holder
+                       and summary_state(resume) == "missing")
             self._html(chat_page(resume, holder, running, page_title, ask, gone, unsaved))
             return
         if path in VENDOR_FILES:
