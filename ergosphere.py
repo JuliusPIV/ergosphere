@@ -6634,6 +6634,29 @@ def restart_self(old_bind, old_port):
     # A fresh watchdog interval for the new process to come up in.
     if watchdog_interval() is not None:
         sd_notify("WATCHDOG=1")
+    # A stop that arrived after serve's check (during the drain above) wins
+    # (#96). From here on SIGTERM/SIGINT take their default action, so one that
+    # lands before execve ends the process instead of being lost in the exec.
+    # signal.signal runs a handler still pending first; the wakeup fd catches
+    # a signal the C-level handler took between that check and the switch.
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    old_wake = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    finally:
+        signal.set_wakeup_fd(old_wake)
+    try:
+        caught = os.read(wake_r, 64)
+    except BlockingIOError:
+        caught = b""
+    os.close(wake_r)
+    os.close(wake_w)
+    if STOP_SIGNALED or caught:
+        print("restart: stop signal received; exiting instead", flush=True)
+        return 0
     try:
         os.execve(sys.executable, argv, env)
     except OSError as exc:
