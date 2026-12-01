@@ -116,7 +116,9 @@ async function pending(page, sid, order, name) {
   await p.click('#stop');
   await caught;
   await p.click('#stop');
-  let s = await until(p, s => s.status !== 'quitting' && s.status !== 'starting', END_WAIT);
+  // A settled page, not the moment between /term's notice text and its status
+  // frame (the notice shows as status there for a few ms, Quit still up).
+  let s = await until(p, s => isEnded(s) || (isHeld(s) && !s.quit), END_WAIT);
   ck(name + '_not_stuck', s.status !== 'quitting' && !(isHeld(s) && s.quit), show(s));
   const replied = p.waitForResponse(r => r.url().includes('/resume'));
   if (order === 'reply_first') {
