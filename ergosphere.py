@@ -4534,10 +4534,9 @@ function followViewport() {
       h = vv.height * vv.scale;
       // Rounding in height times scale must not cost a row.
       if (Math.abs(h - followedVvh) < 1) h = followedVvh;
-    } else {
-      root.setProperty("--vv-top", vv.offsetTop + "px");
     }
     followedVvh = h;
+    root.setProperty("--vv-top", vv.offsetTop + "px");
     root.setProperty("--vvh", h + "px");
   }
   if (!termOpened) return;
