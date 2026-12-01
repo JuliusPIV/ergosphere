@@ -100,6 +100,10 @@ FRAME_CHUNK = 64 * 1024
 # Output queued for one /term client that is not reading. Past this the client
 # is dropped: the page reconnects and resyncs from the replay (SCREEN_CAP).
 CLIENT_QUEUE_CAP = 2 * SCREEN_CAP
+# A stalled sessions folder keeps a summary scan forever. Four are enough for
+# normal concurrent exits; later page loads detect sessions whose scan skipped.
+SUMMARY_SCAN_THREADS = 4
+summary_scan_slots = threading.BoundedSemaphore(SUMMARY_SCAN_THREADS)
 # grok coalesces SIGWINCH. Two resizes closer than this read as one, and the
 # same final size does not repaint.
 REPAINT_PAUSE = 0.25
@@ -1880,20 +1884,29 @@ class Live:
         # The summary scan runs on its own thread: on a stalled sessions folder
         # it would hold up the reader's cleanup and kill_all (stopping every
         # other grok).  Ended goes out now; "unsaved" follows if it applies.
+        if not summary_scan_slots.acquire(blocking=False):
+            return
         self.scan = threading.Thread(target=self._publish_unsaved, daemon=True)
-        self.scan.start()
+        try:
+            self.scan.start()
+        except RuntimeError:
+            self.scan = None
+            summary_scan_slots.release()
 
     def _publish_unsaved(self):
         # grok has exited, so a missing summary will never appear: say so
         # instead of offering Resume (#44).  No lock held during the scan.
-        if find_session(self.sid) is not None:
-            return
-        with self.lock:
-            self.unsaved = True
-            clients = list(self.clients)
-            frame = self._ended_frame()
-        for client in clients:
-            self._enqueue(client, frame, 1)
+        try:
+            if find_session(self.sid) is not None:
+                return
+            with self.lock:
+                self.unsaved = True
+                clients = list(self.clients)
+                frame = self._ended_frame()
+            for client in clients:
+                self._enqueue(client, frame, 1)
+        finally:
+            summary_scan_slots.release()
 
     def _ended_frame(self):
         msg = {"type": "ended"}

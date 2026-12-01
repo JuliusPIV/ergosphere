@@ -19,6 +19,9 @@ Cases (one fresh session id each), with the interleaving each covers:
              sends Ended; unsaved follows once the scan answers
   hungstop   a hung scan during the server stop: kill_all still stops every
              grok and returns
+  startfail  a summary-scan thread start failure still frees the session and
+             closes its PTY master
+  scancap    stalled summary scans have a fixed thread cap
   starting   /chat while the new session is still spawning waits for it,
              never says unsaved
 
@@ -431,6 +434,55 @@ def case_hungstop(c):
     return None
 
 
+def case_startfail(c):
+    live = c.start()
+    tab = c.tab()
+    real = threading.Thread.start
+
+    def start(thread):
+        if getattr(thread, "_target", None) == live._publish_unsaved:
+            raise RuntimeError("can't start new thread")
+        return real(thread)
+
+    threading.Thread.start = start
+    try:
+        c.tell("exit")
+        if not wait_for(lambda: live.proc.poll() is not None):
+            return "grok did not exit"
+        if not wait_for(lambda: c.erg.LIVE.get(c.sid) is None):
+            return "a summary-scan start failure keeps the exited grok in LIVE"
+        if not wait_for(lambda: live.master == -1):
+            return "a summary-scan start failure keeps the exited grok's PTY master open"
+        if not wait_for(lambda: tab.frame("ended")):
+            return "a summary-scan start failure keeps the Ended frame from the tab: %r" % tab.texts
+    finally:
+        threading.Thread.start = real
+    return None
+
+
+def case_scancap(c):
+    cap = 4
+    release = threading.Event()
+    real = c.erg.find_session
+    lives = [c.erg.Live("cap-%d" % i, None, -1, TMP) for i in range(20)]
+    c.erg.find_session = lambda _sid: release.wait(WAIT) or None
+    before = threading.active_count()
+    try:
+        for live in lives:
+            live._publish_ended()
+        added = threading.active_count() - before
+        if added > cap:
+            return "%d stalled summary scans started %d threads, want at most %d" % (
+                len(lives), added, cap)
+    finally:
+        release.set()
+        c.erg.find_session = real
+        for live in lives:
+            if live.scan is not None:
+                live.scan.join(WAIT)
+    return None
+
+
 def case_starting(c):
     real = c.erg.spawn_grok
     spawning, release = threading.Event(), threading.Event()
@@ -466,7 +518,7 @@ def case_starting(c):
 CASES = [("exit", case_exit), ("saved", case_saved), ("quit", case_quit), ("stop", case_stop),
          ("tabs", case_tabs), ("half", case_half), ("resumes", case_resumes),
          ("slowscan", case_slowscan), ("hungexit", case_hungexit), ("hungstop", case_hungstop),
-         ("starting", case_starting)]
+         ("startfail", case_startfail), ("scancap", case_scancap), ("starting", case_starting)]
 
 
 def main():
