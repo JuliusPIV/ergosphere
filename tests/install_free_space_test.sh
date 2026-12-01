@@ -24,6 +24,31 @@ if [[ ! "$got" =~ ^[0-9]+$ ]] || (( got - want > 4096 || want - got > 4096 )); t
 fi
 echo "ok:   free_kib reports $got KiB available with no stat, df or awk on PATH"
 
+# Run as root (supported: ports below 1024), the copy may use the blocks the
+# filesystem reserves for root (review finding on PR 197). rootpy runs the
+# real python3 as if euid were 0, on a filesystem whose non-root space is
+# used up (f_bavail 0) and whose reserved blocks hold 1000 KiB (f_bfree).
+cat >"$work/rootpy" <<EOF
+#!$(command -v python3) -I
+import os, sys
+args = sys.argv[1:]
+i = args.index("-c")
+class Reserved:
+    f_bavail, f_bfree, f_frsize = 0, 1000, 1024
+os.statvfs = lambda p: Reserved()
+os.geteuid = lambda: 0
+sys.argv = ["-c"] + args[i + 2:]
+exec(compile(args[i + 1], "<string>", "exec"), {"__name__": "__main__"})
+EOF
+chmod +x "$work/rootpy"
+# shellcheck disable=SC2016  # $1 and $2 are expanded by the inner bash
+got=$(PYTHON="$work/rootpy" PATH="$work/empty" "$bash_bin" -c 'source "$1"; free_kib "$2"' _ "$work/fn.sh" "$work")
+if [[ "$got" != 1000 ]]; then
+  echo "FAIL: free_kib as root printed '$got' KiB, want 1000 (the root-reserved blocks)"
+  exit 1
+fi
+echo "ok:   free_kib as root counts the root-reserved blocks (1000 KiB)"
+
 # file_kib must size a copy in the destination filesystem's own allocation
 # unit, not a fixed 4 KiB (review finding on PR 197). fakepy runs the real
 # python3 with os.statvfs reporting 1 KiB fragments, as on a 1 KiB-block ext4.

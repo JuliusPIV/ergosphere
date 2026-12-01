@@ -861,10 +861,12 @@ existing_up() {
 # Prints the free KiB on the filesystem holding $1, or nothing when it cannot
 # be read (callers treat empty as "could not read"). python3 is a checked
 # prerequisite; stat, df and awk are not, and df --output is GNU-only.
+# Root may also write into the blocks the filesystem reserves for root.
 free_kib() {
   "$PYTHON" -I -c 'import os, sys
 s = os.statvfs(sys.argv[1])
-print(s.f_bavail * s.f_frsize // 1024)' "$1" 2>/dev/null </dev/null || true
+blocks = s.f_bfree if os.geteuid() == 0 else s.f_bavail
+print(blocks * s.f_frsize // 1024)' "$1" 2>/dev/null </dev/null || true
 }
 
 # file_kib DIR SRC DEST: prints the device of DIR (symlinks followed: a
