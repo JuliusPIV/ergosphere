@@ -19,7 +19,9 @@
 #   6. in an install an old installer did not fill, a byte-identical copy the
 #      user put at a developer path is kept;
 #   7. in an old install, an unreadable listed file is left and the upgrade
-#      finishes.
+#      finishes;
+#   8. with the evidence paths holding the user's own bytes, a listed file
+#      the user copied in is kept.
 #
 # Run: ERGOSPHERE_TEST_PORT=<spare port> bash tests/install_upgrade_dev_files_test.sh
 # No network, no git: the package is served from 127.0.0.1 and grok is a stub
@@ -165,7 +167,7 @@ else bad "user's copy of tests/run_all.sh removed from a cleaned install"; fi
 
 # 7. An unreadable listed file in an old install is left; the upgrade finishes.
 out=$(run_install "$work/old-install.sh")
-locked=$(grep -vE '^(docs/|install\.sh$)' <<<"$removable" | sed '/^$/d' | head -n 1)
+locked=$(grep -E '^tests/' <<<"$removable" | head -n 1)
 chmod 000 "$app/$locked"
 if [[ -r "$app/$locked" ]]; then ok "unreadable listed file: skipped (this user reads mode 000 files)"
 else
@@ -175,4 +177,15 @@ else
     ok "unreadable $locked left, the rest removed, upgrade finished"
   else bad "unreadable $locked: upgrade exit $rc, file $([[ -f "$app/$locked" ]] && echo kept || echo removed)"; fi
 fi
+
+# 8. The evidence paths exist but hold the user's own bytes: no old installer
+# wrote them, so a listed file the user copied in is kept.
+markers=$(sed -n "/^OLD_INSTALL_SET='/,/'\$/p" "$repo/install.sh" | tr -d "'" | sed 's/^OLD_INSTALL_SET=//' | tr ' ' '\n' | sed '/^$/d')
+mine=$(grep -E '^tests/' <<<"$removable" | head -n 1)
+while IFS= read -r rel; do mkdir -p "$app/$(dirname -- "$rel")"; printf 'mine\n' >"$app/$rel"; done <<<"$markers"
+mkdir -p "$app/$(dirname -- "$mine")" && cp -p "$pkg/$mine" "$app/$mine"
+out=$(run_install "$repo/install.sh")
+if [[ "$(wc -l <<<"$markers")" -eq 8 && -f "$app/$mine" && "$out" != *"install: removed"* ]]; then
+  ok "evidence paths with the user's own bytes: $mine kept"
+else bad "evidence paths with the user's own bytes: $mine $([[ -f "$app/$mine" ]] && echo kept || echo removed)"; fi
 exit "$fail"

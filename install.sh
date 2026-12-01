@@ -985,7 +985,8 @@ docs/images/session-list.png docs/images/settings.png'
 # install_files never removes anything (#199). Removes only those: a regular
 # file in DEST, reached through no link, at a path install_files skips, whose
 # bytes match that path in a pre-#97 release (OLD_DEV_FILES), and only in a DEST
-# that holds OLD_INSTALL_SET (an old installer's evidence). Matching this
+# that holds OLD_INSTALL_SET with a pre-#97 release's bytes (an old installer's
+# evidence). Matching this
 # archive is not enough: a file that only the current release has was never
 # written by an old installer, so a user's copy of it is kept. A user's own
 # file or an edited copy at that path is kept. Then the folders that leaves
@@ -1000,11 +1001,16 @@ remove_dev_files() {
     printf 'install: %s holds .git (a checkout), old developer files not checked\n' "$DEST"
     return 0
   fi
+  known=$OLD_DEV_FILES
+  # Each evidence file must hold a pre-#97 release's bytes, not just exist
+  # (#199 r1-1). Only .ghflow.conf ever changed among them, so any mix of
+  # listed versions is one real release's set.
   for rel in $OLD_INSTALL_SET; do
-    [[ -f "$DEST/$rel" ]] || return 0
+    [[ -f "$DEST/$rel" && ! -L "$DEST/$rel" ]] || return 0
+    sha=$(sha_of "$DEST/$rel") || return 0
+    grep -qxF -- "$sha $rel" <<<"$known" || return 0
   done
   real=$(realpath -- "$DEST") || fail install "could not resolve $DEST"
-  known=$OLD_DEV_FILES
   while IFS= read -r rel; do
     case "$rel" in tests/*|docs/*|.git*|.ghflow*) ;; *) continue ;; esac
     dir=$(dirname -- "$rel")
