@@ -859,21 +859,23 @@ existing_up() {
 }
 
 # Prints the free KiB on the filesystem holding $1, or nothing when it cannot
-# be read (callers treat empty as "could not read"). stat -f reads the numbers
-# directly, so a filesystem name with a space cannot shift them. df --output is
-# GNU-only and BusyBox df rejects it. Arithmetic is done in bash, not awk: awk
-# is not in the prerequisite list, so a host without it would be refused here.
+# be read (callers treat empty as "could not read"). python3 is a checked
+# prerequisite; stat, df and awk are not, and df --output is GNU-only.
 free_kib() {
-  local out blocks size
-  out=$(stat -f -c '%a %S' -- "$1" 2>/dev/null) || return 0
-  read -r blocks size <<<"$out"
-  [[ "$blocks" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] || return 0
-  echo $((blocks * size / 1024))
+  "$PYTHON" -I -c 'import os, sys
+s = os.statvfs(sys.argv[1])
+print(s.f_bavail * s.f_frsize // 1024)' "$1" 2>/dev/null </dev/null || true
 }
 
-# Prints the KiB a copy of file $1 takes: 4 KiB blocks, rounded up.
-blocks_kib() {
-  echo $((4 * (($(stat -c %s -- "$1") + 4095) / 4096)))
+# file_kib DIR SRC DEST: prints the device of DIR (symlinks followed: a
+# symlinked vendor/ reports its target's filesystem, the one the copy uses),
+# then the KiB a copy of SRC and of DEST take (4 KiB blocks, rounded up; 0 when
+# DEST is missing). One python3 call per file, not stat: see free_kib.
+file_kib() {
+  "$PYTHON" -I -c 'import os, sys
+def kib(p):
+    return 4 * ((os.stat(p).st_size + 4095) // 4096) if os.path.exists(p) else 0
+print(os.stat(sys.argv[1]).st_dev, kib(sys.argv[2]), kib(sys.argv[3]))' "$@" 2>/dev/null </dev/null || true
 }
 
 # Developer files in the release archive; the server never reads them (#97).
@@ -892,9 +894,9 @@ is_dev_file() {
 # CFG_RESULT is cfg_py's answer for the candidate config: wrote or kept.
 check_writes() {
   local rel dir up dev new old k free cfg_dir cfg_need dirs=() bad=()
-  # Per filesystem (st_dev): running net growth, peak need, and a path to ask df.
+  # Per filesystem (st_dev): running net growth, peak need, and a path to ask for its free space.
   # A symlinked folder such as vendor/ can sit on another disk than DEST.
-  local -A net=() need=() fs_path=()
+  local -A net=() need=() fs_path=() seen=()
   while IFS= read -r -d '' rel; do
     rel=${rel#./}
     if [[ "$rel" == cwd-defaults.json || "$rel" == ergosphere.json || "$rel" == ergosphere.log ]]; then continue; fi
@@ -906,12 +908,11 @@ check_writes() {
     # new sizes would refuse an upgrade that replaces the files one at a time.
     dir="$DEST/$rel"
     existing_up "${dir%/*}"; up=$UP
-    # -L: a folder symlink (vendor/) must report its target's filesystem, the one
-    # df and the copy use. Without it stat reports the link's own filesystem.
-    dev=$(stat -L -c %d -- "$up")
-    new=$(blocks_kib "$SRC/$rel")
-    old=0
-    if [[ -e "$DEST/$rel" ]]; then old=$(blocks_kib "$DEST/$rel"); fi
+    read -r dev new old < <(file_kib "$up" "$SRC/$rel" "$DEST/$rel") || true
+    if [[ ! "${dev:-}" =~ ^[0-9]+$ || ! "${new:-}" =~ ^[0-9]+$ || ! "${old:-}" =~ ^[0-9]+$ ]]; then
+      row invalid space "could not read the size of $SRC/$rel"
+      return 0
+    fi
     fs_path[$dev]=${fs_path[$dev]:-$up}
     if (( ${net[$dev]:-0} + new > ${need[$dev]:-0} )); then need[$dev]=$(( ${net[$dev]:-0} + new )); fi
     net[$dev]=$(( ${net[$dev]:-0} + new - old ))
@@ -920,11 +921,11 @@ check_writes() {
   for dir in ${dirs[@]+"${dirs[@]}"}; do
     existing_up "$dir"; up=$UP
     # One entry per folder: vendor/ holds several files.
-    if [[ ( ! -d "$up" || ! -w "$up" || ! -x "$up" ) && " ${bad[*]-} " != *" $up "* ]]; then bad+=("$up"); fi
+    if [[ ( ! -d "$up" || ! -w "$up" || ! -x "$up" ) && -z "${seen[$up]:-}" ]]; then seen[$up]=1; bad+=("$up"); fi
   done
   if [[ "$1" == wrote ]]; then
     existing_up "${CFG_FILE%/*}"; cfg_dir=$UP
-    if [[ ! -d "$cfg_dir" || ! -w "$cfg_dir" || ! -x "$cfg_dir" ]]; then bad+=("$cfg_dir"); fi
+    if [[ ( ! -d "$cfg_dir" || ! -w "$cfg_dir" || ! -x "$cfg_dir" ) && -z "${seen[$cfg_dir]:-}" ]]; then bad+=("$cfg_dir"); fi
   fi
   if [[ ${#bad[@]} -gt 0 ]]; then
     row invalid write "not writable: ${bad[*]}"
@@ -941,9 +942,11 @@ check_writes() {
     fi
   done
   if [[ "$1" == wrote ]]; then
-    cfg_need=$(blocks_kib "$2")
+    read -r _ cfg_need _ < <(file_kib "$cfg_dir" "$2" "") || true
     free=$(free_kib "$cfg_dir")
-    if [[ ! "$free" =~ ^[0-9]+$ ]]; then
+    if [[ ! "${cfg_need:-}" =~ ^[0-9]+$ ]]; then
+      row invalid space "could not read the size of $2"
+    elif [[ ! "$free" =~ ^[0-9]+$ ]]; then
       row invalid space "could not read the free space of $cfg_dir"
     elif (( free < cfg_need )); then
       row invalid space "$cfg_dir has $free KiB free, the config needs $cfg_need KiB"

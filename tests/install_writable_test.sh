@@ -3,7 +3,7 @@
 # write in is writable and that each filesystem has room for what it copies.
 # Cases, each in a real run and in --check: ERGOSPHERE_CONFIG in a read-only
 # folder; an upgrade whose vendor/ is read-only (ergosphere.py must not be
-# replaced); a disk without room (df reports 1 KiB free). Each stops at the
+# replaced); a disk without room (1 KiB free). Each stops at the
 # check gate with nothing created or changed.
 #
 # Run: ERGOSPHERE_TEST_PORT=<spare port> bash tests/install_writable_test.sh
@@ -35,10 +35,19 @@ cp -p "$repo/ergosphere.py" "$repo/LICENSE" "$d/"
 cp -rp "$repo/vendor" "$d/"
 tar -czf "$work/www/good.tar.gz" -C "$work/pkg" ergosphere-test
 printf '#!/bin/sh\necho "grok 0.0.0-test"\n' >"$work/bin/grok"
-# A full disk without root: stat -f reports 1 KiB free on every filesystem.
-# Other stat calls pass through to the real stat (the installer uses stat -c).
-printf '#!/bin/sh\nif [ "$1" != -f ]; then exec /usr/bin/stat "$@"; fi\necho "1 1024"\n' >"$work/dfbin/stat"
-chmod +x "$work/bin/grok" "$work/dfbin/stat"
+chmod +x "$work/bin/grok"
+# fake_free DIR SH: writes DIR/python3, which answers the installer's free-space
+# question (the call that names statvfs) with the KiB the sh snippet SH puts in
+# $a; $p is the path asked about. Every other call runs the real python3.
+realpy=$(command -v python3)
+fake_free() {
+  mkdir -p "$1"
+  # shellcheck disable=SC2016  # $* and $p are expanded by the stub
+  printf '#!/bin/sh\ncase "$*" in *statvfs*) ;; *) exec %s "$@" ;; esac\nfor p; do :; done\n%s\necho "$a"\n' "$realpy" "$2" >"$1/python3"
+  chmod +x "$1/python3"
+}
+# A full disk without root: 1 KiB free on every filesystem.
+fake_free "$work/dfbin" 'a=1'
 
 python3 -I -c '
 import functools, http.server, sys
@@ -145,7 +154,7 @@ fi
 
 # An upgrade where every file changed in place (same size, new bytes). Each copy
 # is moved over its old file, which frees that file's space, so the disk needs
-# room for the largest file, not for the sum. df reports exactly the largest
+# room for the largest file, not for the sum. The stub reports exactly the largest
 # file: the gate must let it through, since the sequential replace fits.
 h="$work/seqfit"
 mkdir -p "$h/app" "$h/state" "$work/dfpeak"
@@ -160,8 +169,7 @@ while IFS= read -r f; do
   b=$(blocks "$d/$f"); total=$((total + b)); (( b > max )) && max=$b
 done < <(cd "$d" && find . -type f | sed 's|^\./||')
 if (( total <= max )); then bad "sequential fit: fixture needs no more than its largest file"; fi
-printf '#!/bin/sh\nif [ "$1" != -f ]; then exec /usr/bin/stat "$@"; fi\necho "%d 1024"\n' "$max" >"$work/dfpeak/stat"
-chmod +x "$work/dfpeak/stat"
+fake_free "$work/dfpeak" "a=$max"
 out=$(inst "$h" "$h/state/ergosphere.json" "$work/dfpeak" --check); rc=$?
 if [[ "$rc" -eq 0 && "$out" == *"ready: checks passed"* ]]; then
   ok "upgrade in place with room for the largest file (sum $total KiB, free $max KiB): --check passes"
@@ -170,7 +178,7 @@ else
   printf '%s\n' "$out" | tail -n 8
 fi
 # One block less than the largest file: the sequential replace cannot fit.
-printf '#!/bin/sh\nif [ "$1" != -f ]; then exec /usr/bin/stat "$@"; fi\necho "%d 1024"\n' "$((max - 4))" >"$work/dfpeak/stat"
+fake_free "$work/dfpeak" "a=$((max - 4))"
 out=$(inst "$h" "$h/state/ergosphere.json" "$work/dfpeak" --check); rc=$?
 expect_blocked "upgrade in place, one block short" "has $((max - 4)) KiB free, the release needs $max KiB" "$rc" "$out"
 
@@ -183,11 +191,10 @@ cp -p "$d/ergosphere.py" "$d/LICENSE" "$h/app/"
 cp -rp "$d/vendor/." "$work/vendorfs/vendor/"
 ln -s "$work/vendorfs/vendor" "$h/app/vendor"
 echo "/* older release */" >>"$work/vendorfs/vendor/xterm.js"
-# Stub stat -f reports the filesystem of the path it is given (symlinks resolved,
-# as real stat does): the vendor filesystem has room, every other path has 4 KiB.
+# The stub reports the filesystem of the path it is given (symlinks resolved,
+# as statvfs does): the vendor filesystem has room, every other path has 4 KiB.
 # shellcheck disable=SC2016  # the stub's $p is expanded by the stub, not here
-printf '#!/bin/sh\nif [ "$1" != -f ]; then exec /usr/bin/stat "$@"; fi\nfor p; do :; done\nr=$(realpath -- "$p")\ncase "$r" in\n  %s/*) a=1000000 ;;\n  *) a=4 ;;\nesac\necho "$a 1024"\n' "$work/vendorfs" >"$work/dfsym/stat"
-chmod +x "$work/dfsym/stat"
+fake_free "$work/dfsym" 'case "$(realpath -- "$p")" in '"$work/vendorfs"'/*) a=1000000 ;; *) a=4 ;; esac'
 out=$(inst "$h" "$h/state/ergosphere.json" "$work/dfsym" --check); rc=$?
 if [[ "$rc" -eq 0 && "$out" == *"ready: checks passed"* ]]; then
   ok "vendor/ on a roomy filesystem behind a symlink: --check passes"
@@ -212,11 +219,10 @@ if [[ -d "$shm" && -w "$shm" && "$(stat -c %d "$shm")" != "$(stat -c %d "$work")
   # A file in the install dir changes too: both files then share one device
   # group, and only the vendor copy's filesystem is full.
   echo "# older release" >>"$h/app/ergosphere.py"
-  # Stub stat -f follows symlinks, as real stat does: the full filesystem has
+  # The stub follows symlinks, as statvfs does: the full filesystem has
   # 1 KiB, every other path has plenty.
-  # shellcheck disable=SC2016  # the stub's $p and $r are expanded by the stub
-  printf '#!/bin/sh\nif [ "$1" != -f ]; then exec /usr/bin/stat "$@"; fi\nfor p; do :; done\nr=$(realpath -- "$p")\ncase "$r" in\n  %s|%s/*) a=1 ;;\n  *) a=99999999 ;;\nesac\necho "$a 1024"\n' "$vt" "$vt" >"$work/dffull/stat"
-  chmod +x "$work/dffull/stat"
+  # shellcheck disable=SC2016  # the stub's $p is expanded by the stub
+  fake_free "$work/dffull" 'case "$(realpath -- "$p")" in '"$vt|$vt"'/*) a=1 ;; *) a=99999999 ;; esac'
   out=$(inst "$h" "$h/state/ergosphere.json" "$work/dffull" --check); rc=$?
   expect_blocked "vendor/ on a full filesystem behind a symlink" "$h/app/vendor has 1 KiB free, the release needs" "$rc" "$out"
   rm -rf -- "$vt"
@@ -253,6 +259,28 @@ if [[ "$rc" -eq 0 && "$out" == *"ready: checks passed"* ]]; then
   ok "read-only tests/ folder, developer files skipped: --check passes"
 else
   bad "read-only tests/ folder: rc $rc, want --check to pass (install_files skips tests/)"
+  printf '%s\n' "$out" | tail -n 8
+fi
+
+# A host with every listed prerequisite but no stat (review finding on PR 197):
+# the gate reads sizes, devices and free space with python3, so --check passes.
+# PATH holds links to every command on the real PATH except stat.
+mkdir -p "$work/nostat"
+IFS=: read -r -a path_dirs <<<"$PATH"
+for p in "${path_dirs[@]}"; do
+  for f in "$p"/*; do
+    n=${f##*/}
+    if [[ "$n" != stat && -x "$f" && ! -e "$work/nostat/$n" ]]; then ln -s -- "$f" "$work/nostat/$n"; fi
+  done
+done
+h="$work/nostathost"
+mkdir -p "$h"
+out=$(env -u ERGOSPHERE_PORT HOME="$h" PATH="$work/bin:$work/nostat" TMPDIR="$work" ERGOSPHERE_CONFIG="$h/state/ergosphere.json" \
+  ERGOSPHERE_INSTALL_SOURCE_URL="$www/good.tar.gz" setsid -w bash "$repo/install.sh" --check --dir "$h/app" --port "$port" </dev/null 2>&1); rc=$?
+if [[ "$rc" -eq 0 && "$out" == *"ready: checks passed"* ]]; then
+  ok "no stat on PATH: --check passes"
+else
+  bad "no stat on PATH: rc $rc, want --check to pass"
   printf '%s\n' "$out" | tail -n 8
 fi
 
