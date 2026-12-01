@@ -28,8 +28,9 @@ ergosphere.json next to ergosphere.py. A rerun keeps them;
 --bind and --port change only those two keys.
   --yes        approve a non-loopback bind without asking
   --version vA.B.C  install this release instead of the latest (pin or roll back)
-  --check      run the checks only: download the release to a temp dir and check
-               its files are all there; run nothing from it, change nothing
+  --check      run the checks only: ask what a real run asks, download the release
+               to a temp dir and check its files are all there, say what would
+               happen to the server; run nothing from it, change nothing
   --help       this help
 EOF
 }
@@ -261,20 +262,66 @@ for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
         pass' "$1" 2>/dev/null </dev/null || true
 }
 
+# True when BIND is 0.0.0.0 and the port is held on another address (say
+# 127.0.0.2) by something other than this install's server: probe asks only
+# 127.0.0.1, so bind the wildcard as the server does (#150). The port counts
+# as free only when every socket listening on it is this install's server, so
+# its server on 127.0.0.1:PORT does not hide another program on
+# 127.0.0.2:PORT (#142).
+wild_busy() {
+  local own="" b p
+  [[ "$BIND" == 0.0.0.0 ]] || return 1
+  "$PYTHON" -I -c '
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1])))' "$PORT" 2>/dev/null </dev/null && return 1
+  read -r b p own <<<"$(find_own)"
+  [[ -n "$own" && "$p" == "$PORT" ]] || return 0
+  "$PYTHON" -I -c '
+import os, sys
+port, pid = int(sys.argv[1]), sys.argv[2]
+held = set()
+for t in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        rows = open(t).read().splitlines()[1:]
+    except OSError:
+        continue
+    for row in rows:
+        c = row.split()
+        # IPv6 listeners count only on an IPv4-mapped address (::ffff:a.b.c.d);
+        # an IPv6-only one does not clash with 0.0.0.0, and a dual-stack [::]
+        # cannot share the port with an IPv4 socket at all.
+        if len(c) <= 9 or c[3] != "0A":
+            continue
+        a, p = c[1].rsplit(":", 1)
+        if int(p, 16) == port and (len(a) == 8 or a.startswith("0000000000000000FFFF0000")):
+            held.add(c[9])
+mine = set()
+try:
+    for fd in os.listdir("/proc/%s/fd" % pid):
+        link = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+        if link.startswith("socket:["):
+            mine.add(link[8:-1])
+except OSError:
+    sys.exit(0)
+sys.exit(0 if held - mine or not held & mine else 1)' "$PORT" "$own" 2>/dev/null </dev/null
+}
+
 # True when BIND:PORT answers and is not this install's server. Sets HELD_BY.
 port_taken() {
   local h
   probe "$BIND" "$PORT"
   case "$PROBE" in
-    down) return 1 ;;
+    down) wild_busy || return 1 ;;
     match|moved)
       probe_script
       [[ "$PROBE_SCRIPT" != "$(realpath -m -- "$DEST/ergosphere.py")" ]] || return 1
-      HELD_BY="an Ergosphere installed in ${PROBE_SCRIPT%/ergosphere.py} (pid $PROBE_PID)" ;;
-    *)
-      h=$(port_holder "$PORT")
-      if [[ -n "$h" ]]; then HELD_BY="pid ${h%% *} (${h#* })"; else HELD_BY="a program this user cannot see"; fi ;;
+      HELD_BY="an Ergosphere installed in ${PROBE_SCRIPT%/ergosphere.py} (pid $PROBE_PID)"
+      return 0 ;;
   esac
+  h=$(port_holder "$PORT")
+  if [[ -n "$h" ]]; then HELD_BY="pid ${h%% *} (${h#* })"; else HELD_BY="a program this user cannot see"; fi
   return 0
 }
 
@@ -586,7 +633,7 @@ load_config() {
 
 # Checks that depend on the chosen settings. Still before any download.
 check_target() {
-  local cfg=$CFG_FILE up old=0
+  local cfg=$CFG_FILE up old=0 old_pid=""
   printf 'Checking install target:\n'
   if [[ -e "$DEST" && ! -d "$DEST" ]]; then
     row invalid dir "$DEST exists and is not a directory"
@@ -638,22 +685,28 @@ socket.socket().bind((sys.argv[1], 0))' "$BIND" 2>/dev/null; then
     probe "$OLD_BIND" "$OLD_PORT"
     if [[ "$PROBE" == match || "$PROBE" == moved ]]; then
       same_install
-      old=1
+      old=1 old_pid=$PROBE_PID
       row ok server "Ergosphere from this dir running on ${PROBE_AT}, pid $PROBE_PID; it moves to ${BIND}:${PORT}"
     fi
   fi
-  if [[ "$old" -eq 0 || "$OLD_PORT" != "$PORT" ]]; then
-    probe "$BIND" "$PORT"
-    # With old=1 this install's server was already found and reported above.
-    if [[ "$PROBE" == down && "$old" -eq 0 ]]; then probe_own; fi
-    if [[ "$PROBE" == match || "$PROBE" == moved ]]; then same_install; fi
-    case "$PROBE" in
-      match) row ok server "Ergosphere from this dir already running on ${BIND}:${PORT}, pid $PROBE_PID" ;;
-      moved) row ok server "Ergosphere from this dir running on ${PROBE_AT}, pid $PROBE_PID; it moves to ${BIND}:${PORT}" ;;
-      down) row ok server "port $PORT is free" ;;
-      *) row invalid server "port $PORT is in use by something that is not this Ergosphere at ${BIND}; it was not touched" ;;
-    esac
+  # The new address is probed even when only the bind changed (#142): another
+  # program may already listen there on the same port.
+  probe "$BIND" "$PORT"
+  # With old=1 this install's server was already found and reported above; it
+  # may answer on the new address too (a move from or to 0.0.0.0): self.
+  if [[ "$old" -eq 1 && ( "$PROBE" == match || "$PROBE" == moved ) && "$PROBE_PID" == "$old_pid" ]]; then
+    PROBE=self
   fi
+  if [[ "$PROBE" == down && "$old" -eq 0 ]]; then probe_own; fi
+  if [[ "$PROBE" == match || "$PROBE" == moved ]]; then same_install; fi
+  if [[ "$PROBE" == down || "$PROBE" == moved || "$PROBE" == self ]] && wild_busy; then PROBE=other; fi
+  case "$PROBE" in
+    self) ;;
+    match) row ok server "Ergosphere from this dir already running on ${BIND}:${PORT}, pid $PROBE_PID" ;;
+    moved) row ok server "Ergosphere from this dir running on ${PROBE_AT}, pid $PROBE_PID; it moves to ${BIND}:${PORT}" ;;
+    down) row ok server "port $PORT is free" ;;
+    *) row invalid server "port $PORT is in use by something that is not this Ergosphere at ${BIND}; it was not touched" ;;
+  esac
   if is_loopback "$BIND"; then
     row ok bind "$BIND (loopback)"
   else
@@ -862,6 +915,60 @@ has_addr_args() {
   return 1
 }
 
+# --check only: says what start_server would do with the server, from the
+# same facts, and changes nothing. The archive's runtime fingerprint is
+# computed here from its bytes, the way ergosphere.py's runtime_fingerprint
+# does, so nothing from the download runs (#168). If a release changes that
+# formula, the plan says restart where the real run may keep the server.
+plan_server() {
+  local why="" kids noun digest host
+  probe "$OLD_BIND" "$OLD_PORT"
+  if [[ "$PROBE" != match && "$PROBE" != moved ]] && ! same_addr "$OLD_BIND:$OLD_PORT" "$BIND:$PORT"; then probe "$BIND" "$PORT"; fi
+  if [[ "$PROBE" == down ]]; then probe_own; fi
+  if [[ "$PROBE" != match && "$PROBE" != moved ]]; then
+    row ok plan "start a server on ${BIND}:${PORT}"
+    return 0
+  fi
+  digest=$("$PYTHON" -I -c '
+import hashlib, os, sys
+d = hashlib.sha256()
+for name in ("ergosphere.py", "vendor/addon-fit.js", "vendor/xterm.css", "vendor/xterm.js"):
+    d.update(hashlib.sha256(open(os.path.join(sys.argv[1], name), "rb").read()).digest())
+print(d.hexdigest())' "$SRC" </dev/null 2>/dev/null) || digest=""
+  if [[ "$PROBE" == moved ]] || ! same_addr "$PROBE_AT" "$BIND:$PORT"; then
+    why="settings move it from $PROBE_AT to ${BIND}:${PORT}"
+  elif [[ -z "$PROBE_DIGEST" || "$PROBE_DIGEST" != "$digest" ]]; then
+    why="runtime differs"
+  elif has_addr_args "$PROBE_PID"; then
+    why="it was started with --bind/--port; it would then read ergosphere.json"
+  elif [[ -n "$AGENT" && "$AGENT_STATE" == new && "$CFG_SOURCE" == json ]]; then
+    why="agent $AGENT would be added"
+  fi
+  if [[ -z "$why" ]]; then
+    row ok plan "keep pid $PROBE_PID running (already up to date)"
+    return 0
+  fi
+  # The server's own session count (the one its restart gate uses), read with
+  # a GET: nothing is asked to stop. The real run decides again right before
+  # a restart; a session can start or end in between.
+  host=${PROBE_AT%:*}
+  if [[ "$host" == 0.0.0.0 ]]; then host=127.0.0.1; fi
+  kids=$("$CURL" --noproxy '*' -s --max-time 3 "http://${host}:${PROBE_AT##*:}/session-info" 2>/dev/null |
+    "$PYTHON" -I -c '
+import json, sys
+n = json.load(sys.stdin).get("running")
+print(n if type(n) is int and n >= 0 else "")' 2>/dev/null) || kids=""
+  if [[ -z "$kids" ]]; then
+    row ok plan "restart pid $PROBE_PID if it has no grok sessions then (it did not report a count): $why"
+  elif [[ "$kids" -gt 0 ]]; then
+    noun="grok sessions"
+    if [[ "$kids" -eq 1 ]]; then noun="grok session"; fi
+    row ok plan "keep pid $PROBE_PID running ($kids $noun open): $why"
+  else
+    row ok plan "restart pid $PROBE_PID (no grok sessions now): $why"
+  fi
+}
+
 # The server reads bind and port from ergosphere.json, so it runs with no
 # address arguments and without ERGOSPHERE_PORT, which would override the file.
 start_server() {
@@ -1038,18 +1145,19 @@ main() {
   # ERGOSPHERE_PORT counts as a given port, as it does for the server.
   if [[ -z "$ARG_PORT" && -n "${ERGOSPHERE_PORT:-}" ]]; then set_port "$ERGOSPHERE_PORT"; ARG_PORT=$PORT; fi
   check_host
-  if [[ "$WANT_CHECK" -eq 0 ]]; then
-    choose_mode
-    if [[ "$MODE" == manual ]]; then ask_dir; fi
-  fi
+  # --check asks no mode question (automatic unless --manual), but it asks
+  # what the real run asks, so it stops where the real run would (#140).
+  if [[ "$WANT_CHECK" -eq 0 ]]; then choose_mode; fi
+  if [[ "$MODE" == manual ]]; then ask_dir; fi
   [[ -n "${HOME:-}" || "$DEST" != "$DEFAULT_DEST" ]] || fail check "HOME is not set; pass --dir"
   load_config
-  if [[ "$WANT_CHECK" -eq 0 && "$MODE" == manual ]]; then ask_manual; fi
+  if [[ "$MODE" == manual ]]; then ask_manual; fi
   # Every question comes before check_target, whose release check runs the
   # downloaded ergosphere.py in a real run.
-  if [[ "$WANT_CHECK" -eq 0 ]]; then approve_bind; fi
+  approve_bind
   check_target
   if [[ "$WANT_CHECK" -eq 1 ]]; then
+    plan_server
     printf 'ready: checks passed, nothing changed\n'
     return 0
   fi
