@@ -132,41 +132,6 @@ async function keyboardCheck(b, device, kb, pan) {
   }
 }
 
-// Pinch zoom of the page outside the terminal (#158): page scale 2 by CDP,
-// as a pinch does, then back to 1.  The terminal keeps its rows both times,
-// so grok is never resized.  The listener is added after the page's own, so
-// it reads the rows once the page has handled the resize event.
-async function pinchZoomCheck(b) {
-  const ctx = await b.newContext({...devices['Pixel 7']});
-  try {
-    let {p, s, met} = await openPage(ctx);
-    if (!met) return check(false, `no grok view at page size: ${seen(s)}`);
-    const r0 = s.rows;
-    await p.evaluate(() => visualViewport.addEventListener('resize', () => {
-      window.abZoom = {rows: term.rows, scale: visualViewport.scale};
-    }));
-    const cdp = await ctx.newCDPSession(p);
-    const zoom = async scale => {
-      await p.evaluate(() => { window.abZoom = null; });
-      await cdp.send('Emulation.setPageScaleFactor', {pageScaleFactor: scale});
-      const end = Date.now() + WAIT;
-      let z = null;
-      while (Date.now() < end) {
-        z = await p.evaluate(() => window.abZoom);
-        if (z && Math.abs(z.scale - scale) < 0.01) return z.rows;
-        await wait(50);
-      }
-      return `no resize at scale ${scale}`;
-    };
-    const r1 = await zoom(2);
-    const r2 = await zoom(1);
-    ({s, met} = await until(p, x => fitted(x) && x.rows === r0));
-    return check(r1 === r0 && r2 === r0 && met, `rows ${r0}, zoom 2: ${r1}, zoom 1: ${r2}, grok ${s.rows}x${s.cols}`);
-  } finally {
-    await ctx.close();
-  }
-}
-
 // Quit, open the "Resume this session?" box from the ended terminal, then
 // press the bar's Resume instead: the box must close once grok is live (#57).
 async function resumeBoxCheck(b) {
@@ -193,6 +158,37 @@ async function resumeBoxCheck(b) {
     q = await pageUntil(r => r.bar === 'Quit' && r.status === 'Running');
     if (!q.met) return check(false, `bar Resume not live: ${q.r.status}`);
     return check(!q.r.box, q.r.box ? 'box still open over live grok' : 'box closed, grok live');
+  } finally {
+    await ctx.close();
+  }
+}
+
+// Settings with every /session-info reply held 4 s (longer than its 2 s
+// poll): Quit the running session in another page, then the count must reach
+// 0 and Restart turn on (#155).  The replies are the server's own.
+async function settingsPollCheck(b) {
+  const ctx = await b.newContext({viewport: {width: 1280, height: 800}});
+  try {
+    const sp = await ctx.newPage();
+    await sp.route('**/session-info', async route => {
+      const response = await route.fetch();
+      await wait(4000);
+      await route.fulfill({response});
+    });
+    await sp.goto(`http://127.0.0.1:${port}/settings`);
+    const read = () => sp.evaluate(() => ({text: document.getElementById('sessions').textContent,
+      off: document.getElementById('restart').disabled}));
+    let r = await read();
+    if (!r.text.startsWith('Running in this server: 1.')) return check(false, `start: ${r.text}`);
+    const {p, s, met} = await openPage(ctx);
+    if (!met) return check(false, `no grok view to quit: ${seen(s)}`);
+    await p.click('#stop');
+    const zero = x => x.text.startsWith('Running in this server: 0.') && !x.off;
+    const end = Date.now() + WAIT;
+    r = await read();
+    while (!zero(r) && Date.now() < end) { await wait(100); r = await read(); }
+    return check(zero(r), zero(r) ? 'slow replies: 1->0, Restart on'
+      : `slow: shows ${(r.text.match(/\d+/) || ['?'])[0]}, Restart ${r.off ? 'off' : 'on'}`);
   } finally {
     await ctx.close();
   }
@@ -340,10 +336,11 @@ async function run() {
     if (clash.length) throw new Error(`browser.d/ name(s) clash with built-in checks: ${clash.join(', ')}`);
     Object.assign(checks, await browserD.runAll(browserD.list(),
       {b, port, sid, url, WAIT, wait, check, status, until, fitted, caughtUp, seen, openPage, screen, devices}));
-    // Last: these quit and resume the session the other checks share.
-    checks.pinch_zoom = await pinchZoomCheck(b);
+    // Late: these quit and resume the session the other checks share.
     checks.resume_box = await resumeBoxCheck(b);
     checks.ended_view = await endedViewCheck(b);
+    // Last: it quits that session for good.
+    checks.settings_poll = await settingsPollCheck(b);
     return {browser: b.version(), checks};
   } finally {
     await b.close();

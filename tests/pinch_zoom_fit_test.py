@@ -8,8 +8,10 @@ grok's terminal, shared by every viewer of the session, is resized.
 Pixel 7 profile: wait for grok to draw at the page size, set the page scale
 factor to 2 (CDP Emulation.setPageScaleFactor, what a pinch zoom does), read
 the rows right after the page has handled the visual viewport's resize
-event, then go back to scale 1.  Zoomed and back: same rows, and grok still
-at the size it first drew.
+event.  Then turn the phone (a real window resize) while still zoomed: the
+terminal must refit to the new layout and grok redraw at it, not wait for
+the zoom to end.  Back at scale 1 the rows stay as they were fitted while
+zoomed, and grok is at that size.
 
 Run: python3 -B tests/pinch_zoom_fit_test.py
 Needs node's playwright module (NODE_PATH) and Chrome at /usr/bin/google-chrome
@@ -71,8 +73,12 @@ async function zoom(p, cdp, scale) {
     }));
     const cdp = await ctx.newCDPSession(p);
     res.zoomed = await zoom(p, cdp, 2);
+    // Turn the phone while zoomed: the layout becomes landscape.
+    const vp = p.viewportSize();
+    await p.setViewportSize({width: vp.height, height: vp.width});
+    res.turned = await settle(p, s => drawn(s) && s.rows !== res.before.rows, 30000);
     res.unzoomed = await zoom(p, cdp, 1);
-    res.after = await settle(p, s => drawn(s) && s.rows === res.before.rows, 30000);
+    res.after = await settle(p, s => drawn(s) && s.rows === res.turned.rows, 30000);
     await ctx.close();
   } finally { await b.close(); }
   console.log(JSON.stringify(res));
@@ -81,18 +87,21 @@ async function zoom(p, cdp, scale) {
 
 
 def check(r):
-    b, z, u, a = r["before"], r["zoomed"], r["unzoomed"], r["after"]
+    b, z, t, u, a = r["before"], r["zoomed"], r["turned"], r["unzoomed"], r["after"]
     if b["grok"] != "%sx%s" % (b["rows"], b["cols"]):
         return ["grok never drew at the page size (grok %s, terminal %sx%s)" % (b["grok"], b["rows"], b["cols"])]
     fails = []
-    for name, s in (("scale 2", z), ("back at scale 1", u)):
+    for name, s, want in (("scale 2", z, b), ("back at scale 1", u, t)):
         if "error" in s:
             fails.append("%s: %s" % (name, s["error"]))
-        elif (s["rows"], s["cols"]) != (b["rows"], b["cols"]):
+        elif (s["rows"], s["cols"]) != (want["rows"], want["cols"]):
             fails.append("%s: terminal %sx%s (visual viewport %spx), want %sx%s" % (
-                name, s["rows"], s["cols"], s["vvh"], b["rows"], b["cols"]))
-    if a["grok"] != b["grok"]:
-        fails.append("after the zoom: grok %s, want %s" % (a["grok"], b["grok"]))
+                name, s["rows"], s["cols"], s["vvh"], want["rows"], want["cols"]))
+    if t["grok"] != "%sx%s" % (t["rows"], t["cols"]) or t["rows"] == b["rows"]:
+        fails.append("turned while zoomed: terminal %sx%s, grok %s, still the portrait fit %sx%s" % (
+            t["rows"], t["cols"], t["grok"] or "-", b["rows"], b["cols"]))
+    if a["grok"] != t["grok"]:
+        fails.append("after the zoom: grok %s, want %s" % (a["grok"], t["grok"]))
     return fails
 
 
@@ -110,7 +119,7 @@ def main():
     for f in fails:
         print("FAIL pinch zoom fit: %s" % f)
     if not fails:
-        print("PASS pinch zoom fit: a page zoom keeps the terminal's rows and grok's size")
+        print("PASS pinch zoom fit: a page zoom keeps the terminal's rows and grok's size; a turn while zoomed refits")
     return 1 if fails else 0
 
 
