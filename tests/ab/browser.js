@@ -163,9 +163,42 @@ async function resumeBoxCheck(b) {
   }
 }
 
+// Settings with every /session-info reply held 4 s (longer than its 2 s
+// poll): Quit the running session in another page, then the count must reach
+// 0 and Restart turn on (#155).  The replies are the server's own.
+async function settingsPollCheck(b) {
+  const ctx = await b.newContext({viewport: {width: 1280, height: 800}});
+  try {
+    const sp = await ctx.newPage();
+    await sp.route('**/session-info', async route => {
+      const response = await route.fetch();
+      await wait(4000);
+      await route.fulfill({response});
+    });
+    await sp.goto(`http://127.0.0.1:${port}/settings`);
+    const read = () => sp.evaluate(() => ({text: document.getElementById('sessions').textContent,
+      off: document.getElementById('restart').disabled}));
+    let r = await read();
+    if (!r.text.startsWith('Running in this server: 1.')) return check(false, `start: ${r.text}`);
+    const {p, s, met} = await openPage(ctx);
+    if (!met) return check(false, `no grok view to quit: ${seen(s)}`);
+    await p.click('#stop');
+    const zero = x => x.text.startsWith('Running in this server: 0.') && !x.off;
+    const end = Date.now() + WAIT;
+    r = await read();
+    while (!zero(r) && Date.now() < end) { await wait(100); r = await read(); }
+    return check(zero(r), zero(r) ? 'slow replies: 1->0, Restart on'
+      : `slow: shows ${(r.text.match(/\d+/) || ['?'])[0]}, Restart ${r.off ? 'off' : 'on'}`);
+  } finally {
+    await ctx.close();
+  }
+}
+
 // Quit, then Resume: the ended page shows a blank terminal, as one loaded
 // ended does, and Resume shows no frame of the old screen before the new grok
-// draws (#55).
+// draws (#55).  The value states only those two facts: how many frames pass
+// before grok draws depends on host load, so a count would differ between two
+// runs of one build (#253).
 async function endedViewCheck(b) {
   const ctx = await b.newContext({viewport: {width: 1280, height: 800}});
   try {
@@ -191,7 +224,9 @@ async function endedViewCheck(b) {
     let q = await pageUntil(r => r.bar === 'Resume' && r.status === 'Ended');
     if (!q.met) return check(false, `Quit did not end it: ${q.r.status}`);
     const endedRows = q.r.text;
-    // Each frame from the Resume press until grok's first output (Running).
+    // The screen right after the page handles the Resume press, then each
+    // frame until grok's first output (Running).  The first sample does not
+    // wait for a frame, so there is always at least one.
     await p.evaluate(() => {
       window.abFrames = [];
       const tick = () => {
@@ -205,15 +240,16 @@ async function endedViewCheck(b) {
         window.abFrames.push(text);
         requestAnimationFrame(tick);
       };
-      document.getElementById('stop').addEventListener('click', () => requestAnimationFrame(tick), {once: true});
+      document.getElementById('stop').addEventListener('click', tick, {once: true});
     });
     await p.click('#stop');
     q = await pageUntil(r => r.bar === 'Quit' && r.status === 'Running');
     if (!q.met) return check(false, `Resume not live: ${q.r.status}`);
     const frames = await p.evaluate(() => window.abFrames);
-    const old = frames.filter(n => n > 0).length;
-    return check(endedRows === 0 && old === 0,
-      `ended ${endedRows} text rows; resume: old screen ${old}/${frames.length} frames`);
+    const old = frames.some(n => n > 0);
+    return check(endedRows === 0 && frames.length > 0 && !old,
+      `ended ${endedRows ? 'shows text' : 'blank'}; resume: ` +
+      (!frames.length ? 'no frame sampled' : old ? 'old screen shown' : 'no frame of the old screen'));
   } finally {
     await ctx.close();
   }
@@ -305,9 +341,11 @@ async function run() {
     if (clash.length) throw new Error(`browser.d/ name(s) clash with built-in checks: ${clash.join(', ')}`);
     Object.assign(checks, await browserD.runAll(browserD.list(),
       {b, port, sid, url, WAIT, wait, check, status, until, fitted, caughtUp, seen, openPage, screen, devices}));
-    // Last: these quit and resume the session the other checks share.
+    // Late: these quit and resume the session the other checks share.
     checks.resume_box = await resumeBoxCheck(b);
     checks.ended_view = await endedViewCheck(b);
+    // Last: it quits that session for good.
+    checks.settings_poll = await settingsPollCheck(b);
     return {browser: b.version(), checks};
   } finally {
     await b.close();
