@@ -39,9 +39,13 @@ declare -A res
 upgrade_side() { # side code-dir port
   local side=$1 code=$2 port=$3 h="$w/$1" out pid before left cfg
   mkdir -p "$h"
-  # shellcheck disable=SC2016  # $rel is text to match, not to expand
-  sed -e '/case "$rel" in tests\/\*|docs\/\*|\.git\*|\.ghflow\*|install\.sh) continue ;; esac/d' \
+  # The skip line is is_dev_file's match (#197); without it nothing is skipped.
+  # shellcheck disable=SC2016  # $1 is text to match, not to expand
+  sed -e '/case "$1" in tests\/\*|docs\/\*|\.git\*|\.ghflow\*|install\.sh) return 0 ;; esac/d' \
     -e '/^  remove_dev_files$/d' "$code/install.sh" >"$h/old-install.sh"
+  if grep -q 'install.sh) return 0 ;; esac' "$h/old-install.sh"; then
+    res[$side.upgrade]="FAIL could not build the old installer"; return
+  fi
   run() {
     env -u ERGOSPHERE_PORT -u ERGOSPHERE_CONFIG HOME="$h" PATH="$w/bin:$PATH" TMPDIR="$w" \
       ERGOSPHERE_INSTALL_SOURCE_URL="$url" setsid -w bash "$1" --auto --dir "$h/app" --port "$port" </dev/null 2>&1
@@ -59,6 +63,11 @@ upgrade_side() { # side code-dir port
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
     return
   fi
+  # A real pre-#97 install holds that release's .ghflow.conf; the tree's own
+  # changes with main (#197), so put v0.1.0's in place as the evidence.
+  printf '%s\n' 'BASE=main' \
+    "TEST_CMD=python3 -B -c 'import ast,sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]' ergosphere.py && bash -n install.sh" \
+    >"$h/app/.ghflow.conf"
   before=$(devcount)
   cfg=$(sha256sum <"$h/app/ergosphere.json")
   out=$(run "$code/install.sh"); printf '%s\n' "$out" >"$h/upgrade.log"

@@ -196,7 +196,9 @@ async function settingsPollCheck(b) {
 
 // Quit, then Resume: the ended page shows a blank terminal, as one loaded
 // ended does, and Resume shows no frame of the old screen before the new grok
-// draws (#55).
+// draws (#55).  The value states only those two facts: how many frames pass
+// before grok draws depends on host load, so a count would differ between two
+// runs of one build (#253).
 async function endedViewCheck(b) {
   const ctx = await b.newContext({viewport: {width: 1280, height: 800}});
   try {
@@ -222,7 +224,9 @@ async function endedViewCheck(b) {
     let q = await pageUntil(r => r.bar === 'Resume' && r.status === 'Ended');
     if (!q.met) return check(false, `Quit did not end it: ${q.r.status}`);
     const endedRows = q.r.text;
-    // Each frame from the Resume press until grok's first output (Running).
+    // The screen right after the page handles the Resume press, then each
+    // frame until grok's first output (Running).  The first sample does not
+    // wait for a frame, so there is always at least one.
     await p.evaluate(() => {
       window.abFrames = [];
       const tick = () => {
@@ -236,15 +240,16 @@ async function endedViewCheck(b) {
         window.abFrames.push(text);
         requestAnimationFrame(tick);
       };
-      document.getElementById('stop').addEventListener('click', () => requestAnimationFrame(tick), {once: true});
+      document.getElementById('stop').addEventListener('click', tick, {once: true});
     });
     await p.click('#stop');
     q = await pageUntil(r => r.bar === 'Quit' && r.status === 'Running');
     if (!q.met) return check(false, `Resume not live: ${q.r.status}`);
     const frames = await p.evaluate(() => window.abFrames);
-    const old = frames.filter(n => n > 0).length;
-    return check(endedRows === 0 && old === 0,
-      `ended ${endedRows} text rows; resume: old screen ${old}/${frames.length} frames`);
+    const old = frames.some(n => n > 0);
+    return check(endedRows === 0 && frames.length > 0 && !old,
+      `ended ${endedRows ? 'shows text' : 'blank'}; resume: ` +
+      (!frames.length ? 'no frame sampled' : old ? 'old screen shown' : 'no frame of the old screen'));
   } finally {
     await ctx.close();
   }

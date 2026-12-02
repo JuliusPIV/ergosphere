@@ -59,11 +59,12 @@ devlist=$(cd "$pkg" && find . -type f | sed 's|^\./||' | grep -E '^(tests/|docs/
 [[ -n "$devlist" ]] || { bad "package holds no developer files; the test cannot run"; exit 1; }
 
 # The pre-#97 installer: the same script without the skip line and without
-# the removal step (#199).
-# shellcheck disable=SC2016  # $rel is text to match, not to expand
-sed -e '/case "$rel" in tests\/\*|docs\/\*|\.git\*|\.ghflow\*|install\.sh) continue ;; esac/d' \
+# the removal step (#199). The skip line is is_dev_file's match (#197 moved it
+# there): without it is_dev_file matches nothing, as before #97.
+# shellcheck disable=SC2016  # $1 is text to match, not to expand
+sed -e '/case "$1" in tests\/\*|docs\/\*|\.git\*|\.ghflow\*|install\.sh) return 0 ;; esac/d' \
   -e '/^  remove_dev_files$/d' "$repo/install.sh" >"$work/old-install.sh"
-if grep -q 'install.sh) continue ;; esac' "$work/old-install.sh" || grep -qx '  remove_dev_files' "$work/old-install.sh"; then
+if grep -q 'install.sh) return 0 ;; esac' "$work/old-install.sh" || grep -qx '  remove_dev_files' "$work/old-install.sh"; then
   bad "could not build the old installer"; exit 1
 fi
 
@@ -104,14 +105,28 @@ printf 'mine\n' >"$app/notes.txt"
 printf 'mine\n' >"$app/tests/my-notes.txt"
 printf '# my edit\n' >>"$app/tests/run_all.sh"
 # An install of an older release holds that release's copy: v0.1.0's .ghflow.conf.
-printf '%s\n' 'BASE=main' \
-  "TEST_CMD=python3 -B -c 'import ast,sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]' ergosphere.py && bash -n install.sh" \
-  >"$app/.ghflow.conf"
+# The old installer here copies this tree's .ghflow.conf, which changes with
+# main (#197), so each old install gets v0.1.0's, as a real pre-#97 one has.
+old_conf() {
+  printf '%s\n' 'BASE=main' \
+    "TEST_CMD=python3 -B -c 'import ast,sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]' ergosphere.py && bash -n install.sh" \
+    >"$app/.ghflow.conf"
+}
+old_conf
 mv -- "$app/docs" "$work/outside/docs" && ln -s "$work/outside/docs" "$app/docs"
 outside_before=$(cd "$work/outside" && find . -type f -print0 | sort -z | xargs -0 sha256sum)
 cfg_sha=$(sha "$app/ergosphere.json")
 py_sha=$(sha "$app/ergosphere.py")
 log_size=$(stat -c %s "$app/ergosphere.log")
+
+# A file is removable only if its bytes in the install are a pre-#97 release's
+# (OLD_DEV_FILES). The rest (new or changed since then) is what no old
+# installer wrote, so it stays with install.sh and the user's files.
+oldset=$(sed -n "/^OLD_DEV_FILES='/,/^'\$/p" "$repo/install.sh" | sed '1d;$d')
+removable=""; kept=""
+while IFS= read -r rel; do
+  if grep -qxF -- "$(sha "$app/$rel") $rel" <<<"$oldset"; then removable+="$rel"$'\n'; else kept+="$rel"$'\n'; fi
+done <<<"$devlist"
 
 # 3. The current installer.
 out=$(run_install "$repo/install.sh")
@@ -120,14 +135,6 @@ if [[ -n "$p" && "$p" != "$pid" ]]; then pids+=("$p"); fi
 if ! grep -q '^Ergosphere is running' <<<"$out"; then
   bad "upgrade did not finish"; printf '%s\n' "$out" | tail -n 15; exit 1
 fi
-# A file is removable only if its bytes are a pre-#97 release's (OLD_DEV_FILES).
-# The rest of the archive (new or changed since then) is what no old installer
-# wrote, so it stays with install.sh and the user's files.
-oldset=$(sed -n "/^OLD_DEV_FILES='/,/^'\$/p" "$repo/install.sh" | sed '1d;$d')
-removable=""; kept=""
-while IFS= read -r rel; do
-  if grep -qxF -- "$(sha "$pkg/$rel") $rel" <<<"$oldset"; then removable+="$rel"$'\n'; else kept+="$rel"$'\n'; fi
-done <<<"$devlist"
 left=$(devfiles)
 want_left=$({ printf '%s\n' install.sh tests/my-notes.txt tests/run_all.sh; printf '%s' "$kept"; } | sort -u)
 if [[ "$left" == "$want_left" ]]; then ok "upgrade removed only the pre-#97 developer files; the archive files no old installer wrote, install.sh, the user's files and the edited tests/run_all.sh stay"
@@ -167,6 +174,7 @@ else bad "user's copy of tests/run_all.sh removed from a cleaned install"; fi
 
 # 7. An unreadable listed file in an old install is left; the upgrade finishes.
 out=$(run_install "$work/old-install.sh")
+old_conf
 locked=$(grep -E '^tests/' <<<"$removable" | head -n 1)
 chmod 000 "$app/$locked"
 if [[ -r "$app/$locked" ]]; then ok "unreadable listed file: skipped (this user reads mode 000 files)"
