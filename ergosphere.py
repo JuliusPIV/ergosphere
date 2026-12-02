@@ -101,6 +101,10 @@ FRAME_CHUNK = 64 * 1024
 # Output queued for one /term client that is not reading. Past this the client
 # is dropped: the page reconnects and resyncs from the replay (SCREEN_CAP).
 CLIENT_QUEUE_CAP = 2 * SCREEN_CAP
+# A stalled sessions folder keeps a summary scan forever. Four are enough for
+# normal concurrent exits; later page loads detect sessions whose scan skipped.
+SUMMARY_SCAN_THREADS = 4
+summary_scan_slots = threading.BoundedSemaphore(SUMMARY_SCAN_THREADS)
 # grok coalesces SIGWINCH. Two resizes closer than this read as one, and the
 # same final size does not repaint.
 REPAINT_PAUSE = 0.25
@@ -336,6 +340,32 @@ def find_session(sid):
         if row and row["id"] == sid:
             return row
     return None
+
+
+def summary_state(sid):
+    # "missing": the sessions folder was listed and no group has this
+    # session's summary.json, so grok never saved it (#44).  "found": a
+    # summary.json is there (readable or not).  "error": the lookup failed,
+    # which proves nothing: callers keep Resume instead of saying unsaved.
+    if not isinstance(sid, str) or not SID_RE.match(sid):
+        return "missing"
+    try:
+        groups = list(os.scandir(sessions_root()))
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "error"
+    for group in groups:
+        try:
+            if not group.is_dir(follow_symlinks=False):
+                continue
+            os.stat(os.path.join(group.path, sid, "summary.json"))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "error"
+        return "found"
+    return "missing"
 
 
 def session_dir_for(sid):
@@ -1771,6 +1801,10 @@ class Live:
         self.watcher = None
         self.closed = False
         self.ended_sent = False
+        # grok exited before it wrote summary.json: nothing to resume (#44).
+        self.unsaved = False
+        # The thread that looks for summary.json once grok has ended.
+        self.scan = None
         self.sub_state = {"rows": {}, "order": []}
         self.sub_lock = threading.Lock()
 
@@ -1879,17 +1913,46 @@ class Live:
     def _publish_ended(self):
         # Every attached client, once: the reader (grok exited) and
         # shutdown (Quit from one tab) both call this.
-        frame = self._ended_frame()
         with self.lock:
             if self.ended_sent:
                 return
             self.ended_sent = True
             clients = list(self.clients)
+            frame = self._ended_frame()
         for client in clients:
             self._enqueue(client, frame, 1)
+        # The summary scan runs on its own thread: on a stalled sessions folder
+        # it would hold up the reader's cleanup and kill_all (stopping every
+        # other grok).  Ended goes out now; "unsaved" follows if it applies.
+        if not summary_scan_slots.acquire(blocking=False):
+            return
+        self.scan = threading.Thread(target=self._publish_unsaved, daemon=True)
+        try:
+            self.scan.start()
+        except RuntimeError:
+            self.scan = None
+            summary_scan_slots.release()
+
+    def _publish_unsaved(self):
+        # grok has exited, so a missing summary will never appear: say so
+        # instead of offering Resume (#44).  No lock held during the scan.
+        try:
+            if summary_state(self.sid) != "missing":
+                return
+            with self.lock:
+                self.unsaved = True
+                clients = list(self.clients)
+                frame = self._ended_frame()
+            for client in clients:
+                self._enqueue(client, frame, 1)
+        finally:
+            summary_scan_slots.release()
 
     def _ended_frame(self):
-        return json.dumps({"type": "ended"}).encode("utf-8")
+        msg = {"type": "ended"}
+        if self.unsaved:
+            msg["unsaved"] = True
+        return json.dumps(msg).encode("utf-8")
 
     def attach(self, handler):
         client = _Client(handler)
@@ -1902,11 +1965,13 @@ class Live:
             if snap:
                 client.replayed = True
                 self._enqueue(client, snap)
-            late = self.ended_sent
+            # Read with the client added, under the lock: a later "unsaved"
+            # from _publish_unsaved reaches this client either way.
+            late = self._ended_frame() if self.ended_sent else None
         self._enqueue(client, self._subagent_frame(), 1)
         if late:
             # Attached after the ended frame went out (Quit raced this attach).
-            self._enqueue(client, self._ended_frame(), 1)
+            self._enqueue(client, late, 1)
         return client
 
     def detach(self, client):
@@ -2387,6 +2452,12 @@ def settled_state(sid, with_turn=True):
             return state
 
 
+UNSAVED_TEXT = "This session was never saved, so it cannot be resumed."
+# No summary.json: grok exited before it saved this session (#44), or the id
+# was never a session. Resume can never work for it.
+UNSAVED_REPLY = {"ok": False, "unsaved": True, "state": "unsaved", "error": UNSAVED_TEXT}
+
+
 def resume_reply(sid, cols=80, rows=24):
     # /resume reply (code, body), or None when a start of sid began after this
     # request looked (open_live: SessionBusy "starting"): look again once done.
@@ -2401,6 +2472,10 @@ def resume_reply(sid, cols=80, rows=24):
                       "error": "session is already running"})
     row = find_session(sid)
     if row is None:
+        if summary_state(sid) == "missing":
+            return (404, UNSAVED_REPLY)
+        # A summary that cannot be read now, or a sessions folder that cannot
+        # be listed: no proof it was never saved, so a later Resume may work.
         return (404, {"ok": False, "error": "unknown session"})
     cwd = row.get("cwd")
     # Also a folder deleted after session_state looked.
@@ -2494,12 +2569,13 @@ def dashboard_owners(scan=None):
     return owned
 
 
-def list_states():
+def list_states(scan=None):
     """Session id -> session_state for each session with a live grok here or on this host.
 
     One /proc pass (ProcScan) serves every session in the list.
     """
-    scan = ProcScan()
+    if scan is None:
+        scan = ProcScan()
     sids = set(dashboard_owners(scan))
     with LIVE_LOCK:
         sids.update(LIVE)
@@ -2509,6 +2585,96 @@ def list_states():
         if state["state"] not in ("stopped", "folder-missing"):
             out[sid] = state
     return out
+
+
+POLL_SCAN_MAX_AGE = 15.0
+_POLL_SCAN_LOCK = threading.Lock()
+_POLL_SCAN = {}
+
+
+def _turn_marked(raw):
+    return bool(raw) and _TURN_MARK in raw.replace(b"\0", b" ")
+
+
+def _proc_ident(pid):
+    """(ppid, start time) from one read of /proc/<pid>/stat, or None.
+
+    The start time (field 22) tells a reused pid from the process the
+    snapshot saw, even when the new process has the same argv.
+    """
+    try:
+        raw = open("/proc/%d/stat" % int(pid), "rb").read()
+    except (OSError, ValueError):
+        return None
+    fields = raw[raw.rfind(b")") + 2:].split()
+    if len(fields) < 20:
+        return None
+    return fields[1], fields[19]
+
+
+def _poll_snapshot(scan):
+    # Watched: every grok, every turn-mark process, and their ancestors, by
+    # argv, ppid and start time. A grok quitting, a turn ending, a pid taken
+    # by another process (even with the same argv), or a reparent changes one.
+    watch = {}
+    for pid in list(scan.groks) + [p for p, raw in scan.cmd.items() if _turn_marked(raw)]:
+        for _ in range(64):
+            if pid in watch or pid not in scan.ppids:
+                break
+            ident = _proc_ident(pid)
+            if ident is not None and ident[0] != str(scan.ppids[pid]).encode():
+                ident = None  # changed since the scan read it: the next check rescans
+            watch[pid] = (scan.cmd.get(pid, b""), ident)
+            pid = scan.ppids[pid]
+    return {"scan": scan, "at": time.monotonic(), "watch": watch}
+
+
+def _poll_snapshot_valid(snap):
+    # Every argv is read again (a process can exec into grok at any time);
+    # stat is read only for watched pids, not for every pid as ProcScan does.
+    if time.monotonic() - snap["at"] > POLL_SCAN_MAX_AGE:
+        return False
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return False
+    watch = snap["watch"]
+    me = os.getpid()
+    seen = 0
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        raw = read_proc_cmdline(pid)
+        if pid in watch:
+            argv, ident = watch[pid]
+            if raw != argv or ident is None or _proc_ident(pid) != ident:
+                return False
+            seen += 1
+        elif pid != me and (grok_cmdline(raw) or _turn_marked(raw)):
+            return False
+    return seen == len(watch)
+
+
+def poll_scan():
+    """ProcScan for the two polls (/session-info?id=, /list-rows) only (#42).
+
+    Reuses the last full /proc pass while nothing it depends on changed
+    (_poll_snapshot_valid), so an unchanged poll reads each argv but no
+    stat. own() and open files are read again per call.
+    Every action and page load keeps its own fresh ProcScan. No lock is
+    held while scanning.
+    """
+    with _POLL_SCAN_LOCK:
+        snap = _POLL_SCAN.get("snap")
+    if snap is None or not _poll_snapshot_valid(snap):
+        snap = _poll_snapshot(ProcScan())
+        with _POLL_SCAN_LOCK:
+            _POLL_SCAN["snap"] = snap
+    view = copy.copy(snap["scan"])
+    view._own = None
+    view._fds = {}
+    return view
 
 
 # summary.json updated_at is ISO-8601, for example
@@ -4043,7 +4209,7 @@ document.getElementById("pick").hidden = false;
 """.replace("@@VERSION@@", html.escape(VERSION))
 
 
-def chat_page(resume="", holder=None, running=False, title="", ask=False, gone=""):
+def chat_page(resume="", holder=None, running=False, title="", ask=False, gone="", unsaved=False):
     # Full-height xterm. Leaving this page drops the socket and does not
     # ask the server to kill grok. A reload or a second window reattaches.
     # running: this server already has the grok process. Only then does the
@@ -4145,7 +4311,7 @@ body { position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); }
 </style>
 </head>
 <body>
-<div id="bar"><a href="/">← Session List</a> | <button id="stop" type="button">Quit</button> | <span id="status">@@STATUS@@</span> | <span id="title"@@TITLE_ATTR@@>@@TITLE@@</span><span id="title-gap"@@GAP_ATTR@@> | </span><span id="sid">Session ID: @@SID_TEXT@@</span></div>
+<div id="bar"><a href="/">← Session List</a> | <button id="stop" type="button">Quit</button> | <span id="status">@@STATUS@@</span> <a id="fresh" href="/" hidden>Start a new session</a> | <span id="title"@@TITLE_ATTR@@>@@TITLE@@</span><span id="title-gap"@@GAP_ATTR@@> | </span><span id="sid">Session ID: @@SID_TEXT@@</span></div>
 <div id="version">v@@VERSION@@</div>
 <div id="wrap"><div id="stage"><div id="resume-ask" hidden><div>Resume this session?</div><button type="button" id="resume-yes">Resume</button><button type="button" id="resume-no">Cancel</button></div><div id="busy"><div id="busy-text">@@NOTICE@@</div><a id="open-there" hidden>Open it there</a><button id="take" type="button"@@BUTTON_ATTR@@>@@BUTTON_LABEL@@</button> <a id="busy-back" href="/" hidden>Back</a></div><div id="term"></div></div></div>
 <script src="/vendor/xterm.js"></script>
@@ -4262,6 +4428,8 @@ var running = @@RUN_JS@@;
 // Stopped and its folder exists: ask to resume on load (#52). A missing
 // folder makes every Resume fail (#43), so that page does not ask.
 var askOnLoad = @@ASK_JS@@;
+// grok exited before it saved this session (#44): no Resume, ever.
+var unsaved = @@UNSAVED_JS@@;
 // Stopped and its folder was deleted: why Resume cannot work, or "" (#43).
 var goneText = @@GONE_JS@@;
 var termOpened = false;
@@ -4562,13 +4730,30 @@ function onPinchEnd(ev) {
 // A phone keyboard shrinks only the visual viewport (Chrome on Android
 // since 108, Safari on iOS), and iOS pans it to show the focused field. The
 // page follows it and refits, so grok redraws its input line above the
-// keyboard and again at full height when the keyboard closes.
+// keyboard and again at full height when the keyboard closes. A pinch zoom
+// of the page (outside the terminal) also shrinks the visual viewport, but
+// by its scale: zoomed, the page uses the height the screen shows at scale
+// 1 (height times scale), so a zoom alone leaves grok's terminal, shared by
+// every viewer, at its size (#158), while a real resize such as turning the
+// phone or a keyboard still refits.  Zoomed, panning keeps the page's top so
+// the whole page can be panned to; when the height changes, the page's
+// bottom (grok's input line) goes to the bottom of what is on screen.
+var followedVvh = 0;
 function followViewport() {
   var vv = window.visualViewport;
   if (vv) {
     var root = document.documentElement.style;
-    root.setProperty("--vvh", vv.height + "px");
-    root.setProperty("--vv-top", vv.offsetTop + "px");
+    var h = vv.height;
+    var top = vv.offsetTop;
+    if (Math.abs(vv.scale - 1) > 0.001) {
+      h = vv.height * vv.scale;
+      // Rounding in height times scale must not cost a row.
+      if (Math.abs(h - followedVvh) < 1) h = followedVvh;
+      top = h === followedVvh ? null : Math.max(0, vv.offsetTop + vv.height - h);
+    }
+    followedVvh = h;
+    if (top !== null) root.setProperty("--vv-top", top + "px");
+    root.setProperty("--vvh", h + "px");
   }
   if (!termOpened) return;
   try { fit.fit(); } catch (err) {}
@@ -4582,6 +4767,7 @@ function resumeAskOpen() {
   return !document.getElementById("resume-ask").hidden;
 }
 function openResumeAsk() {
+  if (unsaved) return;
   var box = document.getElementById("resume-ask");
   if (!box.hidden || goneText) return;
   box.hidden = false;
@@ -4789,6 +4975,16 @@ function showEnded() {
   if (sawOutput && termOpened) {
     try { term.reset(); } catch (err) {}
   }
+  // A later showEnded (the socket's close) keeps the unsaved notice.
+  if (!unsaved) return;
+  closeResumeAsk();
+  setStatus(@@UNSAVED_TEXT@@, false);
+  document.getElementById("stop").hidden = true;
+  document.getElementById("fresh").hidden = false;
+}
+function showUnsaved() {
+  unsaved = true;
+  showEnded();
 }
 // The folder is gone: say so and offer no Resume, which would always fail.
 function showGone(text) {
@@ -4854,6 +5050,10 @@ function resumeSession(tries) {
     if (data.stopping === true && tries < 40 && !stopping) {
       setStatus("waiting for the last grok to exit", false);
       retryTimer = setTimeout(function () { retryTimer = null; resumeSession(tries + 1); }, 250);
+      return;
+    }
+    if (data.unsaved === true) {
+      showUnsaved();
       return;
     }
     if (data.state === "folder-missing" && typeof data.error === "string") {
@@ -4945,7 +5145,8 @@ function connect() {
       try {
         var msg = JSON.parse(ev.data);
         if (msg && msg.type === "ended") {
-          showEnded();
+          if (msg.unsaved === true) showUnsaved();
+          else showEnded();
           return;
         }
         if (msg && msg.type === "session" && msg.id) {
@@ -5025,6 +5226,7 @@ function connect() {
   };
 }
 document.getElementById("stop").addEventListener("click", function () {
+  if (unsaved) return;
   if (ended) {
     resumeSession();
     return;
@@ -5133,9 +5335,12 @@ else if (!hold) {
   ensureTerm();
   try { fit.fit(); } catch (err) {}
   setSid(sid);
-  showEnded();
-  if (goneText) showGone(goneText);
-  else if (askOnLoad) openResumeAsk();
+  if (unsaved) showUnsaved();
+  else {
+    showEnded();
+    if (goneText) showGone(goneText);
+    else if (askOnLoad) openResumeAsk();
+  }
 }
 </script>
 </body>
@@ -5154,6 +5359,10 @@ else if (!hold) {
         "@@SID_JS@@", json.dumps(sid_js)
     ).replace("@@HOLD_JS@@", hold_js).replace("@@RUN_JS@@", run_js).replace(
         "@@ASK_JS@@", "true" if ask else "false"
+    ).replace(
+        "@@UNSAVED_JS@@", "true" if unsaved and not held and not running else "false"
+    ).replace(
+        "@@UNSAVED_TEXT@@", script_json(UNSAVED_TEXT)
     ).replace(
         "@@GONE_JS@@", script_json(gone)
     ).replace(
@@ -5330,7 +5539,7 @@ class Handler(BaseHTTPRequestHandler):
     def _list_rows(self):
         # The list page polls this. Unchanged rows cost one short reply.
         _total, sessions = load_sessions(None)
-        owners = list_states()
+        owners = list_states(poll_scan())
         tag = list_rows_tag(sessions, owners)
         if self.headers.get("X-Rows-Tag", "") == tag:
             self.send_response(204)
@@ -5519,7 +5728,9 @@ class Handler(BaseHTTPRequestHandler):
             gone = ""
             if state["state"] == "folder-missing" and isinstance(saved, dict):
                 gone = folder_missing_text(saved.get("cwd"))
-            self._html(chat_page(resume, holder, running, page_title, ask, gone))
+            unsaved = (saved is None and state["state"] == "stopped" and not running and not holder
+                       and summary_state(resume) == "missing")
+            self._html(chat_page(resume, holder, running, page_title, ask, gone, unsaved))
             return
         if path in VENDOR_FILES:
             self._vendor(path)
@@ -5842,7 +6053,7 @@ class Handler(BaseHTTPRequestHandler):
         if saved is None and live_row is None:
             self._json(404, {"error": "not found"})
             return
-        state = session_state(want)
+        state = session_state(want, scan=poll_scan())
         if saved is None:
             body = dict(live_row)
             body["title"] = ""
@@ -6678,6 +6889,37 @@ def restart_self(old_bind, old_port):
     # A fresh watchdog interval for the new process to come up in.
     if watchdog_interval() is not None:
         sd_notify("WATCHDOG=1")
+    # A stop that arrived after serve's check (during the drain above) wins
+    # (#96). From here on SIGTERM/SIGINT take their default action, so one that
+    # lands before execve ends the process instead of being lost in the exec.
+    # signal.signal runs a handler still pending first; the wakeup fd catches
+    # a signal the C-level handler took between that check and the switch.
+    # No free descriptor (EMFILE) must not cost the restart: switch without it.
+    try:
+        wake_r, wake_w = os.pipe()
+    except OSError:
+        wake_r = wake_w = -1
+    if wake_w >= 0:
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        old_wake = signal.set_wakeup_fd(wake_w)
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    finally:
+        if wake_w >= 0:
+            signal.set_wakeup_fd(old_wake)
+    caught = b""
+    if wake_r >= 0:
+        try:
+            caught = os.read(wake_r, 64)
+        except BlockingIOError:
+            pass
+        os.close(wake_r)
+        os.close(wake_w)
+    if STOP_SIGNALED or caught:
+        print("restart: stop signal received; exiting instead", flush=True)
+        return 0
     try:
         os.execve(sys.executable, argv, env)
     except OSError as exc:
