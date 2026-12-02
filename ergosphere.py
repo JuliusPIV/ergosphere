@@ -4720,13 +4720,30 @@ function onPinchEnd(ev) {
 // A phone keyboard shrinks only the visual viewport (Chrome on Android
 // since 108, Safari on iOS), and iOS pans it to show the focused field. The
 // page follows it and refits, so grok redraws its input line above the
-// keyboard and again at full height when the keyboard closes.
+// keyboard and again at full height when the keyboard closes. A pinch zoom
+// of the page (outside the terminal) also shrinks the visual viewport, but
+// by its scale: zoomed, the page uses the height the screen shows at scale
+// 1 (height times scale), so a zoom alone leaves grok's terminal, shared by
+// every viewer, at its size (#158), while a real resize such as turning the
+// phone or a keyboard still refits.  Zoomed, panning keeps the page's top so
+// the whole page can be panned to; when the height changes, the page's
+// bottom (grok's input line) goes to the bottom of what is on screen.
+var followedVvh = 0;
 function followViewport() {
   var vv = window.visualViewport;
   if (vv) {
     var root = document.documentElement.style;
-    root.setProperty("--vvh", vv.height + "px");
-    root.setProperty("--vv-top", vv.offsetTop + "px");
+    var h = vv.height;
+    var top = vv.offsetTop;
+    if (Math.abs(vv.scale - 1) > 0.001) {
+      h = vv.height * vv.scale;
+      // Rounding in height times scale must not cost a row.
+      if (Math.abs(h - followedVvh) < 1) h = followedVvh;
+      top = h === followedVvh ? null : Math.max(0, vv.offsetTop + vv.height - h);
+    }
+    followedVvh = h;
+    if (top !== null) root.setProperty("--vv-top", top + "px");
+    root.setProperty("--vvh", h + "px");
   }
   if (!termOpened) return;
   try { fit.fit(); } catch (err) {}
