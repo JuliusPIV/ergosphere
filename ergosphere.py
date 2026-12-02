@@ -1900,6 +1900,7 @@ class Live:
             self.clients.append(client)
             snap = self._replay()
             if snap:
+                client.replayed = True
                 self._enqueue(client, snap)
             late = self.ended_sent
         self._enqueue(client, self._subagent_frame(), 1)
@@ -1942,11 +1943,18 @@ class Live:
         with self._master_fd() as fd:
             resize_pty(fd, self.proc, cols, rows)
 
-    def repaint(self, cols, rows):
+    def repaint(self, cols, rows, replayed=True):
         # The replay is only an approximation of the screen: it can be trimmed,
         # and it was drawn for whatever size the PTY had then. grok redraws
         # only cells it changed and ignores a SIGWINCH at the same size, so
         # step one row away and back to make it clear and paint every cell.
+        # With nothing replayed the client gets every byte grok writes from
+        # now on: only set the size.  A grok still starting (the attach right
+        # after Create or Resume) would otherwise read the stepped size and
+        # start one row short of the page (#252).
+        if not replayed:
+            self.resize(cols, rows)
+            return
         rows = dim_arg(str(rows), 24)
         bump = rows - 1 if rows > 1 else rows + 1
         self.resize(cols, bump)
@@ -2173,6 +2181,8 @@ class _Client:
         # Bytes in queue. Over CLIENT_QUEUE_CAP the client is dropped.
         self.queued = 0
         self.dropped = False
+        # Set by Live.attach: this client was sent a replay of earlier output.
+        self.replayed = False
         self.lock = threading.Lock()
 
 
@@ -6041,7 +6051,7 @@ class Handler(BaseHTTPRequestHandler):
             note = json.dumps({"type": "session", "id": sid, "reattach": True})
             self._send_frame(1, note.encode("utf-8"))
             client = live.attach(self)
-            live.repaint(cols, rows)
+            live.repaint(cols, rows, client.replayed)
             self._read_input(live)
         finally:
             if live is not None:
