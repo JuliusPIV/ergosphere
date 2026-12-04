@@ -12,6 +12,7 @@
 # Keys "1", "2", "3" ask for three long links that share a prefix
 # (last=oneRc<code>, twoRc<code>, threeRc<code>).
 import fcntl
+import json
 import os
 import re
 import select
@@ -32,6 +33,23 @@ off = None
 last = "none"
 wheels = 0
 drag = False
+
+
+def arg_value(name):
+    try:
+        return sys.argv[sys.argv.index(name) + 1]
+    except (ValueError, IndexError):
+        return ""
+
+
+sid = arg_value("--session-id")
+if sid:
+    folder = os.path.expanduser("~/.grok/sessions/ab/%s" % sid)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "summary.json"), "w") as handle:
+        json.dump({"info": {"id": sid, "cwd": arg_value("--cwd")},
+                   "generated_title": "A/B stand-in session",
+                   "updated_at": "2026-01-01T00:00:00Z"}, handle)
 
 
 def size():
