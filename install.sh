@@ -28,8 +28,10 @@ ergosphere.json next to ergosphere.py. A rerun keeps them;
 --bind and --port change only those two keys.
   --yes        approve a non-loopback bind without asking
   --version vA.B.C  install this release instead of the latest (pin or roll back)
-  --check      run the checks only: download the release to a temp dir and check
-               its files are all there; run nothing from it, change nothing
+  --check      run the checks only: ask what a real run asks, download the release
+               to a temp dir, check its files are all there and the install and
+               config folders are writable with room for it, say what would
+               happen to the server; run nothing from it, change nothing
   --help       this help
 EOF
 }
@@ -261,20 +263,66 @@ for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
         pass' "$1" 2>/dev/null </dev/null || true
 }
 
+# True when BIND is 0.0.0.0 and the port is held on another address (say
+# 127.0.0.2) by something other than this install's server: probe asks only
+# 127.0.0.1, so bind the wildcard as the server does (#150). The port counts
+# as free only when every socket listening on it is this install's server, so
+# its server on 127.0.0.1:PORT does not hide another program on
+# 127.0.0.2:PORT (#142).
+wild_busy() {
+  local own="" b p
+  [[ "$BIND" == 0.0.0.0 ]] || return 1
+  "$PYTHON" -I -c '
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1])))' "$PORT" 2>/dev/null </dev/null && return 1
+  read -r b p own <<<"$(find_own)"
+  [[ -n "$own" && "$p" == "$PORT" ]] || return 0
+  "$PYTHON" -I -c '
+import os, sys
+port, pid = int(sys.argv[1]), sys.argv[2]
+held = set()
+for t in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        rows = open(t).read().splitlines()[1:]
+    except OSError:
+        continue
+    for row in rows:
+        c = row.split()
+        # IPv6 listeners count only on an IPv4-mapped address (::ffff:a.b.c.d);
+        # an IPv6-only one does not clash with 0.0.0.0, and a dual-stack [::]
+        # cannot share the port with an IPv4 socket at all.
+        if len(c) <= 9 or c[3] != "0A":
+            continue
+        a, p = c[1].rsplit(":", 1)
+        if int(p, 16) == port and (len(a) == 8 or a.startswith("0000000000000000FFFF0000")):
+            held.add(c[9])
+mine = set()
+try:
+    for fd in os.listdir("/proc/%s/fd" % pid):
+        link = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+        if link.startswith("socket:["):
+            mine.add(link[8:-1])
+except OSError:
+    sys.exit(0)
+sys.exit(0 if held - mine or not held & mine else 1)' "$PORT" "$own" 2>/dev/null </dev/null
+}
+
 # True when BIND:PORT answers and is not this install's server. Sets HELD_BY.
 port_taken() {
   local h
   probe "$BIND" "$PORT"
   case "$PROBE" in
-    down) return 1 ;;
+    down) wild_busy || return 1 ;;
     match|moved)
       probe_script
       [[ "$PROBE_SCRIPT" != "$(realpath -m -- "$DEST/ergosphere.py")" ]] || return 1
-      HELD_BY="an Ergosphere installed in ${PROBE_SCRIPT%/ergosphere.py} (pid $PROBE_PID)" ;;
-    *)
-      h=$(port_holder "$PORT")
-      if [[ -n "$h" ]]; then HELD_BY="pid ${h%% *} (${h#* })"; else HELD_BY="a program this user cannot see"; fi ;;
+      HELD_BY="an Ergosphere installed in ${PROBE_SCRIPT%/ergosphere.py} (pid $PROBE_PID)"
+      return 0 ;;
   esac
+  h=$(port_holder "$PORT")
+  if [[ -n "$h" ]]; then HELD_BY="pid ${h%% *} (${h#* })"; else HELD_BY="a program this user cannot see"; fi
   return 0
 }
 
@@ -425,15 +473,28 @@ print(runpy.run_path(sys.argv[1])["runtime_fingerprint"]())
   [[ "$PROBE_DIGEST" != "$digest" ]]
 }
 
-# Number of processes whose parent is $1 (the server's grok sessions).
-child_count() {
-  local f line ppid n=0
-  for f in /proc/[0-9]*/stat; do
-    IFS= read -r line 2>/dev/null <"$f" || continue
-    read -r _ ppid _ <<<"${line##*) }"
-    if [[ "$ppid" == "$1" ]]; then n=$((n + 1)); fi
-  done
-  printf '%s\n' "$n"
+# restart_gate BIND:PORT. Asks the server there for a Settings restart, the
+# server's own zero-sessions gate: it counts its sessions under its launch
+# lock and, when there are none, refuses every launch from then on. Sets GATE
+# to ok, busy (GATE_SESSIONS is the server's count) or the error to show.
+restart_gate() {
+  local host=${1%:*} port=${1##*:} out code
+  if [[ "$host" == 0.0.0.0 ]]; then host=127.0.0.1; fi
+  GATE="no answer" GATE_SESSIONS=""
+  out=$("$CURL" --noproxy '*' -s --max-time 10 -w '\n%{http_code}' -H "Origin: http://${host}:${port}" \
+    -H 'Content-Type: application/json' --data '{"action":"restart"}' "http://${host}:${port}/settings") || return 0
+  code=${out##*$'\n'}
+  if [[ "$code" == 200 ]]; then GATE=ok; return 0; fi
+  out=$(printf '%s' "${out%$'\n'*}" | "$PYTHON" -I -c '
+import json, sys
+d = json.load(sys.stdin)
+n = d.get("sessions")
+if type(n) is int and n > 0:
+    print("busy", n)
+else:
+    print("error", str(d.get("error") or "no reason given")[:200])
+' 2>/dev/null) || out="error no JSON reply"
+  if [[ "$out" == busy* ]]; then GATE=busy GATE_SESSIONS=${out#busy }; else GATE="HTTP $code: ${out#error }"; fi
 }
 
 # cfg_py read AGENT AGENT_DIR | write BIND PORT SET_BIND SET_PORT AGENT AGENT_DIR
@@ -573,7 +634,7 @@ load_config() {
 
 # Checks that depend on the chosen settings. Still before any download.
 check_target() {
-  local cfg=$CFG_FILE up old=0
+  local cfg=$CFG_FILE up old=0 old_pid=""
   printf 'Checking install target:\n'
   if [[ -e "$DEST" && ! -d "$DEST" ]]; then
     row invalid dir "$DEST exists and is not a directory"
@@ -625,22 +686,28 @@ socket.socket().bind((sys.argv[1], 0))' "$BIND" 2>/dev/null; then
     probe "$OLD_BIND" "$OLD_PORT"
     if [[ "$PROBE" == match || "$PROBE" == moved ]]; then
       same_install
-      old=1
+      old=1 old_pid=$PROBE_PID
       row ok server "Ergosphere from this dir running on ${PROBE_AT}, pid $PROBE_PID; it moves to ${BIND}:${PORT}"
     fi
   fi
-  if [[ "$old" -eq 0 || "$OLD_PORT" != "$PORT" ]]; then
-    probe "$BIND" "$PORT"
-    # With old=1 this install's server was already found and reported above.
-    if [[ "$PROBE" == down && "$old" -eq 0 ]]; then probe_own; fi
-    if [[ "$PROBE" == match || "$PROBE" == moved ]]; then same_install; fi
-    case "$PROBE" in
-      match) row ok server "Ergosphere from this dir already running on ${BIND}:${PORT}, pid $PROBE_PID" ;;
-      moved) row ok server "Ergosphere from this dir running on ${PROBE_AT}, pid $PROBE_PID; it moves to ${BIND}:${PORT}" ;;
-      down) row ok server "port $PORT is free" ;;
-      *) row invalid server "port $PORT is in use by something that is not this Ergosphere at ${BIND}; it was not touched" ;;
-    esac
+  # The new address is probed even when only the bind changed (#142): another
+  # program may already listen there on the same port.
+  probe "$BIND" "$PORT"
+  # With old=1 this install's server was already found and reported above; it
+  # may answer on the new address too (a move from or to 0.0.0.0): self.
+  if [[ "$old" -eq 1 && ( "$PROBE" == match || "$PROBE" == moved ) && "$PROBE_PID" == "$old_pid" ]]; then
+    PROBE=self
   fi
+  if [[ "$PROBE" == down && "$old" -eq 0 ]]; then probe_own; fi
+  if [[ "$PROBE" == match || "$PROBE" == moved ]]; then same_install; fi
+  if [[ "$PROBE" == down || "$PROBE" == moved || "$PROBE" == self ]] && wild_busy; then PROBE=other; fi
+  case "$PROBE" in
+    self) ;;
+    match) row ok server "Ergosphere from this dir already running on ${BIND}:${PORT}, pid $PROBE_PID" ;;
+    moved) row ok server "Ergosphere from this dir running on ${PROBE_AT}, pid $PROBE_PID; it moves to ${BIND}:${PORT}" ;;
+    down) row ok server "port $PORT is free" ;;
+    *) row invalid server "port $PORT is in use by something that is not this Ergosphere at ${BIND}; it was not touched" ;;
+  esac
   if is_loopback "$BIND"; then
     row ok bind "$BIND (loopback)"
   else
@@ -712,22 +779,46 @@ download() {
   SRC=${hits[0]%/ergosphere.py}
 }
 
+# vendor_names FILE: the vendor file names the release's ergosphere.py serves
+# (its VENDOR_FILES literal), one per line. ast only parses the file; nothing
+# from it runs. This installer comes from main, so the list must come from the
+# release, not from here (#194).
+vendor_names() {
+  "$PYTHON" -I -B -c '
+import ast, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        tree = ast.parse(f.read())
+    node = [n for n in tree.body if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "VENDOR_FILES" for t in n.targets)][-1]
+    names = [v[0] for v in ast.literal_eval(node.value).values()]
+except (OSError, SyntaxError, ValueError, TypeError, AttributeError, IndexError,
+        KeyError, RecursionError, MemoryError):
+    sys.exit(1)
+if not names or not all(isinstance(n, str) and n not in ("", ".", "..") and "/" not in n
+                        and "\0" not in n and "\n" not in n for n in names):
+    sys.exit(1)
+print("\n".join(names))' "$1" </dev/null 2>/dev/null
+}
+
 # Before anything changes. --check only looks at the downloaded files and runs
-# nothing from them. A real run also runs the release's own --check (vendor
+# nothing from them; it and a real run both build the candidate config with
+# this installer's own cfg_py and check writability and free space. A real run
+# also runs the release's own --check (vendor
 # files, grok, the server's config validators) against the config this run
 # would write, built in STAGE from copies; that --check never writes config.
 verify_release() {
-  local out sb=0 sp=0 cand legacy f missing=()
+  local out sb=0 sp=0 cand legacy f names missing=()
   download
-  for f in vendor/xterm.js vendor/xterm.css vendor/addon-fit.js; do
-    if [[ ! -f "$SRC/$f" ]]; then missing+=("$f"); fi
-  done
-  if [[ ${#missing[@]} -gt 0 ]]; then
-    row invalid release "archive is missing ${missing[*]}"
+  if ! names=$(vendor_names "$SRC/ergosphere.py"); then
+    row invalid release "cannot read the vendor file list (VENDOR_FILES) from its ergosphere.py"
     return 0
   fi
-  if [[ "$WANT_CHECK" -eq 1 ]]; then
-    row ok release "archive holds ergosphere.py and its vendor files (--check runs nothing from it)"
+  while IFS= read -r f; do
+    if [[ ! -f "$SRC/vendor/$f" ]]; then missing+=("vendor/$f"); fi
+  done <<<"$names"
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    row invalid release "archive is missing ${missing[*]}"
     return 0
   fi
   cand="$STAGE/cfg/ergosphere.json" legacy="$STAGE/cfg/cwd-defaults.json"
@@ -746,12 +837,129 @@ verify_release() {
     row invalid config "${out//$'\n'/; }"
     return 0
   fi
+  check_writes "$out" "$cand"
+  if [[ "$WANT_CHECK" -eq 1 ]]; then
+    row ok release "archive holds ergosphere.py and its vendor files (--check runs nothing from it)"
+    return 0
+  fi
   if out=$(cd -- "$STAGE" && unset ERGOSPHERE_PORT && PATH="${GROK%/*}:$PATH" ERGOSPHERE_CONFIG="$cand" \
       "$PYTHON" -I -B "$SRC/ergosphere.py" --check </dev/null 2>&1); then
     row ok release "ergosphere.py --check passed with the settings this run writes"
   else
     out=${out//"$cand"/"$CFG_FILE"}
     row invalid release "ergosphere.py --check failed: ${out//$'\n'/; }"
+  fi
+}
+
+# Sets UP to the path itself when it exists, else its nearest existing parent.
+# A variable, not $( ): that would drop a newline at the end of a folder name.
+existing_up() {
+  UP=$1
+  while [[ ! -e "$UP" ]]; do UP=${UP%/*}; UP=${UP:-/}; done
+}
+
+# Prints the free KiB on the filesystem holding $1, or nothing when it cannot
+# be read (callers treat empty as "could not read"). python3 is a checked
+# prerequisite; stat, df and awk are not, and df --output is GNU-only.
+# Root may also write into the blocks the filesystem reserves for root.
+free_kib() {
+  "$PYTHON" -I -c 'import os, sys
+s = os.statvfs(sys.argv[1])
+blocks = s.f_bfree if os.geteuid() == 0 else s.f_bavail
+print(blocks * s.f_frsize // 1024)' "$1" 2>/dev/null </dev/null || true
+}
+
+# file_kib DIR SRC DEST: prints the device of DIR (symlinks followed: a
+# symlinked vendor/ reports its target's filesystem, the one the copy uses);
+# the KiB a copy of SRC takes there (rounded up to DIR's fragment size); and
+# the KiB DEST and DEST.part hold now (their allocated blocks; 0 when missing
+# or DEST is empty). One python3 call per file, not stat: see free_kib.
+file_kib() {
+  "$PYTHON" -I -c 'import os, sys
+d, src, dst = sys.argv[1:4]
+fr = os.statvfs(d).f_frsize or 4096
+def held(p):
+    return os.stat(p).st_blocks * 512 // 1024 if p and os.path.isfile(p) else 0
+copy = -(-os.stat(src).st_size // fr) * fr
+print(os.stat(d).st_dev, -(-copy // 1024), held(dst), held(dst + ".part" if dst else ""))' "$@" 2>/dev/null </dev/null || true
+}
+
+# Developer files in the release archive; the server never reads them (#97).
+# Not export-ignore: ghflow's reviewers read a git archive of the repo.
+# install_files and check_writes both use this, so the gate never checks a
+# folder the install will not write in.
+is_dev_file() {
+  case "$1" in tests/*|docs/*|.git*|.ghflow*|install.sh) return 0 ;; esac
+  return 1
+}
+
+# check_writes CFG_RESULT CANDIDATE. Every folder install_files and
+# write_config will write in must be writable now (-w/-x, no probe writes),
+# and each filesystem must hold what is copied there, so a read-only folder or
+# a full disk stops at the gate instead of after half the files are replaced.
+# CFG_RESULT is cfg_py's answer for the candidate config: wrote or kept.
+check_writes() {
+  local rel dir up dev new old part k free cfg_dir cfg_need dirs=() bad=()
+  # Per filesystem (st_dev): running net growth, peak need, and a path to ask for its free space.
+  # A symlinked folder such as vendor/ can sit on another disk than DEST.
+  local -A net=() need=() fs_path=() seen=()
+  while IFS= read -r -d '' rel; do
+    rel=${rel#./}
+    if [[ "$rel" == cwd-defaults.json || "$rel" == ergosphere.json || "$rel" == ergosphere.log ]]; then continue; fi
+    if is_dev_file "$rel"; then continue; fi
+    [[ "$(sha_of "$SRC/$rel")" != "$(sha_of "$DEST/$rel")" ]] || continue
+    # install_files copies each file beside the old one, then moves it over,
+    # which frees the old one. So the peak is the top of the running total in
+    # the same order: earlier files' net growth plus this copy. The sum of all
+    # new sizes would refuse an upgrade that replaces the files one at a time.
+    # A stale .part from an earlier failed run is truncated by cp before the
+    # copy is written, so its blocks are free again before the copy needs them.
+    dir="$DEST/$rel"
+    existing_up "${dir%/*}"; up=$UP
+    read -r dev new old part < <(file_kib "$up" "$SRC/$rel" "$DEST/$rel") || true
+    if [[ ! "${dev:-}" =~ ^[0-9]+$ || ! "${new:-}" =~ ^[0-9]+$ || ! "${old:-}" =~ ^[0-9]+$ || ! "${part:-}" =~ ^[0-9]+$ ]]; then
+      row invalid space "could not read the size of $SRC/$rel"
+      return 0
+    fi
+    fs_path[$dev]=${fs_path[$dev]:-$up}
+    net[$dev]=$(( ${net[$dev]:-0} - part ))
+    if (( net[$dev] + new > ${need[$dev]:-0} )); then need[$dev]=$(( net[$dev] + new )); fi
+    net[$dev]=$(( net[$dev] + new - old ))
+    dirs+=("${dir%/*}")
+  done < <(cd "$SRC" && find . -type f -print0 | sort -z)
+  for dir in ${dirs[@]+"${dirs[@]}"}; do
+    existing_up "$dir"; up=$UP
+    # One entry per folder: vendor/ holds several files.
+    if [[ ( ! -d "$up" || ! -w "$up" || ! -x "$up" ) && -z "${seen[$up]:-}" ]]; then seen[$up]=1; bad+=("$up"); fi
+  done
+  if [[ "$1" == wrote ]]; then
+    existing_up "${CFG_FILE%/*}"; cfg_dir=$UP
+    if [[ ( ! -d "$cfg_dir" || ! -w "$cfg_dir" || ! -x "$cfg_dir" ) && -z "${seen[$cfg_dir]:-}" ]]; then bad+=("$cfg_dir"); fi
+  fi
+  if [[ ${#bad[@]} -gt 0 ]]; then
+    row invalid write "not writable: ${bad[*]}"
+  else
+    row ok write "the install and config folders are writable"
+  fi
+  for k in "${!need[@]}"; do
+    if (( need[$k] <= 0 )); then continue; fi
+    free=$(free_kib "${fs_path[$k]}")
+    if [[ ! "$free" =~ ^[0-9]+$ ]]; then
+      row invalid space "could not read the free space of ${fs_path[$k]}"
+    elif (( free < need[$k] )); then
+      row invalid space "${fs_path[$k]} has $free KiB free, the release needs ${need[$k]} KiB"
+    fi
+  done
+  if [[ "$1" == wrote ]]; then
+    read -r _ cfg_need _ < <(file_kib "$cfg_dir" "$2" "") || true
+    free=$(free_kib "$cfg_dir")
+    if [[ ! "${cfg_need:-}" =~ ^[0-9]+$ ]]; then
+      row invalid space "could not read the size of $2"
+    elif [[ ! "$free" =~ ^[0-9]+$ ]]; then
+      row invalid space "could not read the free space of $cfg_dir"
+    elif (( free < cfg_need )); then
+      row invalid space "$cfg_dir has $free KiB free, the config needs $cfg_need KiB"
+    fi
   fi
 }
 
@@ -766,6 +974,7 @@ install_files() {
   while IFS= read -r -d '' rel; do
     rel=${rel#./}
     if [[ "$rel" == cwd-defaults.json || "$rel" == ergosphere.json || "$rel" == ergosphere.log ]]; then continue; fi
+    if is_dev_file "$rel"; then continue; fi
     if [[ "$(sha_of "$SRC/$rel")" != "$(sha_of "$DEST/$rel")" ]]; then
       { mkdir -p -- "$DEST/$(dirname -- "$rel")" &&
         cp -p -- "$SRC/$rel" "$DEST/$rel.part" &&
@@ -820,10 +1029,64 @@ has_addr_args() {
   return 1
 }
 
+# --check only: says what start_server would do with the server, from the
+# same facts, and changes nothing. The archive's runtime fingerprint is
+# computed here from its bytes, the way ergosphere.py's runtime_fingerprint
+# does, so nothing from the download runs (#168). If a release changes that
+# formula, the plan says restart where the real run may keep the server.
+plan_server() {
+  local why="" kids noun digest host
+  probe "$OLD_BIND" "$OLD_PORT"
+  if [[ "$PROBE" != match && "$PROBE" != moved ]] && ! same_addr "$OLD_BIND:$OLD_PORT" "$BIND:$PORT"; then probe "$BIND" "$PORT"; fi
+  if [[ "$PROBE" == down ]]; then probe_own; fi
+  if [[ "$PROBE" != match && "$PROBE" != moved ]]; then
+    row ok plan "start a server on ${BIND}:${PORT}"
+    return 0
+  fi
+  digest=$("$PYTHON" -I -c '
+import hashlib, os, sys
+d = hashlib.sha256()
+for name in ("ergosphere.py", "vendor/addon-fit.js", "vendor/xterm.css", "vendor/xterm.js"):
+    d.update(hashlib.sha256(open(os.path.join(sys.argv[1], name), "rb").read()).digest())
+print(d.hexdigest())' "$SRC" </dev/null 2>/dev/null) || digest=""
+  if [[ "$PROBE" == moved ]] || ! same_addr "$PROBE_AT" "$BIND:$PORT"; then
+    why="settings move it from $PROBE_AT to ${BIND}:${PORT}"
+  elif [[ -z "$PROBE_DIGEST" || "$PROBE_DIGEST" != "$digest" ]]; then
+    why="runtime differs"
+  elif has_addr_args "$PROBE_PID"; then
+    why="it was started with --bind/--port; it would then read ergosphere.json"
+  elif [[ -n "$AGENT" && "$AGENT_STATE" == new && "$CFG_SOURCE" == json ]]; then
+    why="agent $AGENT would be added"
+  fi
+  if [[ -z "$why" ]]; then
+    row ok plan "keep pid $PROBE_PID running (already up to date)"
+    return 0
+  fi
+  # The server's own session count (the one its restart gate uses), read with
+  # a GET: nothing is asked to stop. The real run decides again right before
+  # a restart; a session can start or end in between.
+  host=${PROBE_AT%:*}
+  if [[ "$host" == 0.0.0.0 ]]; then host=127.0.0.1; fi
+  kids=$("$CURL" --noproxy '*' -s --max-time 3 "http://${host}:${PROBE_AT##*:}/session-info" 2>/dev/null |
+    "$PYTHON" -I -c '
+import json, sys
+n = json.load(sys.stdin).get("running")
+print(n if type(n) is int and n >= 0 else "")' 2>/dev/null) || kids=""
+  if [[ -z "$kids" ]]; then
+    row ok plan "restart pid $PROBE_PID if it has no grok sessions then (it did not report a count): $why"
+  elif [[ "$kids" -gt 0 ]]; then
+    noun="grok sessions"
+    if [[ "$kids" -eq 1 ]]; then noun="grok session"; fi
+    row ok plan "keep pid $PROBE_PID running ($kids $noun open): $why"
+  else
+    row ok plan "restart pid $PROBE_PID (no grok sessions now): $why"
+  fi
+}
+
 # The server reads bind and port from ergosphere.json, so it runs with no
 # address arguments and without ERGOSPHERE_PORT, which would override the file.
 start_server() {
-  local out deadline kids at why=""
+  local out deadline at why=""
   out=$(cd -- "$DEST" && unset ERGOSPHERE_PORT && "$PYTHON" ergosphere.py --check </dev/null 2>&1) ||
     fail install "ergosphere.py --check failed: ${out//$'\n'/; }"
   SRV_BIND=$BIND SRV_PORT=$PORT
@@ -847,23 +1110,34 @@ start_server() {
       printf 'start: already running, pid %s (read back from /health)\n' "$PID"
       return 0
     fi
-    # A restart kills its grok sessions, so only restart a server that has none.
-    kids=$(child_count "$PID")
-    if [[ "$kids" -gt 0 ]]; then
-      local noun="grok sessions"
-      if [[ "$kids" -eq 1 ]]; then noun="grok session"; fi
-      SRV_BIND=${PROBE_AT%:*} SRV_PORT=${PROBE_AT##*:}
-      SERVER_NOTE="Ergosphere pid $PID keeps running as before ($why) because it has $kids $noun open; when they are done run: kill $PID, then rerun this installer"
-      printf 'start: already running, pid %s, not restarted (%s %s open): %s\n' "$PID" "$kids" "$noun" "$why"
-      return 0
-    fi
     # check_target saw the new address free, but the download took time.
-    # Probe it again right before the kill, so a taken port stops nothing.
+    # Probe it again right before the restart, so a taken port stops nothing.
     at=$PROBE_AT
     probe "$BIND" "$PORT"
     if [[ "$PROBE" != down && "$PROBE_PID" != "$PID" ]]; then
       fail start "port $PORT is in use by something that is not this Ergosphere; it was not touched, and pid $PID keeps running on $at (rerun once $PORT is free)"
     fi
+    # A restart kills its grok sessions, so only restart a server that has
+    # none. The server decides and then takes no new session (#63); a count
+    # taken here could miss a session started before the kill.
+    restart_gate "$at"
+    if [[ "$GATE" == busy ]]; then
+      local noun="grok sessions"
+      if [[ "$GATE_SESSIONS" -eq 1 ]]; then noun="grok session"; fi
+      SRV_BIND=${at%:*} SRV_PORT=${at##*:}
+      SERVER_NOTE="Ergosphere pid $PID keeps running as before ($why) because it has $GATE_SESSIONS $noun open; when they are done run: kill $PID, then rerun this installer"
+      printf 'start: already running, pid %s, not restarted (%s %s open): %s\n' "$PID" "$GATE_SESSIONS" "$noun" "$why"
+      return 0
+    fi
+    # No answer in 10 s: the request may still be queued there. If the server
+    # handles it later it still counts its sessions first, so the only thing
+    # that can happen is a Settings restart of an idle server.
+    if [[ "$GATE" == "no answer" ]]; then
+      fail start "pid $PID on $at did not answer the restart request in 10 s; nothing was stopped, but it may still restart itself on the new code if it has no grok sessions when it gets to the request (rerun this installer after that)"
+    fi
+    [[ "$GATE" == ok ]] || fail start "pid $PID on $at did not agree to stop ($GATE); it was left running"
+    # SIGTERM right after the reply: it wins over the pending restart, so the
+    # server exits instead of starting itself again.
     printf 'start: restarting pid %s (no grok sessions): %s\n' "$PID" "$why"
     kill "$PID" 2>/dev/null || true
     deadline=$((SECONDS + 10))
@@ -985,18 +1259,19 @@ main() {
   # ERGOSPHERE_PORT counts as a given port, as it does for the server.
   if [[ -z "$ARG_PORT" && -n "${ERGOSPHERE_PORT:-}" ]]; then set_port "$ERGOSPHERE_PORT"; ARG_PORT=$PORT; fi
   check_host
-  if [[ "$WANT_CHECK" -eq 0 ]]; then
-    choose_mode
-    if [[ "$MODE" == manual ]]; then ask_dir; fi
-  fi
+  # --check asks no mode question (automatic unless --manual), but it asks
+  # what the real run asks, so it stops where the real run would (#140).
+  if [[ "$WANT_CHECK" -eq 0 ]]; then choose_mode; fi
+  if [[ "$MODE" == manual ]]; then ask_dir; fi
   [[ -n "${HOME:-}" || "$DEST" != "$DEFAULT_DEST" ]] || fail check "HOME is not set; pass --dir"
   load_config
-  if [[ "$WANT_CHECK" -eq 0 && "$MODE" == manual ]]; then ask_manual; fi
+  if [[ "$MODE" == manual ]]; then ask_manual; fi
   # Every question comes before check_target, whose release check runs the
   # downloaded ergosphere.py in a real run.
-  if [[ "$WANT_CHECK" -eq 0 ]]; then approve_bind; fi
+  approve_bind
   check_target
   if [[ "$WANT_CHECK" -eq 1 ]]; then
+    plan_server
     printf 'ready: checks passed, nothing changed\n'
     return 0
   fi
