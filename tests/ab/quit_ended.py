@@ -118,6 +118,8 @@ class Hold:
         self.on_detach = on_detach
         self.held, self.release = threading.Event(), threading.Event()
         self.term_done = threading.Event()
+        # The handler is waiting for the tab's next frame (past its STOP check).
+        self.reading = threading.Event()
         self.handler_thread = None
         self.client = None
         self.term_seconds = None
@@ -127,6 +129,7 @@ class Hold:
 def install_hooks(erg):
     holds = {}
     real_send, real_term, real_detach = erg.Handler._send_frame, erg.Handler._term, erg.Live.detach
+    real_read = erg.Handler._read_frame
 
     def sid_of(handler):
         query = urllib.parse.urlsplit(handler.path).query
@@ -163,7 +166,14 @@ def install_hooks(erg):
             if hold.on_detach:
                 hold.release.set()
 
+    def read_frame(handler):
+        hold = getattr(handler, "_hold", None)
+        if hold and threading.get_ident() == hold.handler_thread:
+            hold.reading.set()
+        return real_read(handler)
+
     erg.Handler._send_frame, erg.Handler._term, erg.Live.detach = send_frame, term, detach
+    erg.Handler._read_frame = read_frame
     return holds
 
 
@@ -243,6 +253,12 @@ def case_slow_socket(erg, holds, port, cwd):
 def case_server_stop(erg, holds, port, cwd):
     sid = start_live(erg, cwd)
     tab, hold = held_tab(holds, port, sid, False)
+    # An attached tab, waiting for input: a handler still before its read
+    # loop sees STOP and leaves before kill_all publishes ended (on main too,
+    # where repaint's pause hid it; #252 dropped that pause when nothing is
+    # replayed).
+    if not hold.reading.wait(WAIT):
+        raise RuntimeError("the tab's handler never waited for input")
     erg.STOP.set()
     try:
         start = time.monotonic()
