@@ -242,14 +242,14 @@ ask_port() {
 # Prints "pid name" of a process listening on TCP port $2 at bind $1, when
 # this user can see its sockets, or nothing. A listener counts when its
 # address is the bind, the bind as IPv4-mapped IPv6, or a wildcard (0.0.0.0,
-# ::); for bind 0.0.0.0 every IPv4 or IPv4-mapped listener counts. The port
+# ::); for bind 0.0.0.0 every IPv4 or IPv4-mapped listener counts, and for
+# localhost 127.0.0.1 and ::1 both count (curl may reach either). The port
 # alone is not enough: another program may hold it on another address (#249).
 port_holder() {
   "$PYTHON" -I -c '
 import os, socket, struct, sys
 bind, port, inodes = sys.argv[1], int(sys.argv[2]), set()
-if bind == "localhost":
-    bind = "127.0.0.1"
+binds = {"127.0.0.1", "::1"} if bind == "localhost" else {bind}
 def addr(h):
     # /proc/net/tcp* hold the address as 32-bit words in host byte order.
     if len(h) == 8:
@@ -270,7 +270,7 @@ for t in ("/proc/net/tcp", "/proc/net/tcp6"):
             continue
         a = addr(h)
         v4 = a[7:] if a.startswith("::ffff:") and "." in a else a
-        if v4 in (bind, "0.0.0.0", "::") or (bind == "0.0.0.0" and "." in v4):
+        if v4 in binds | {"0.0.0.0", "::"} or (bind == "0.0.0.0" and "." in v4):
             inodes.add("socket:[%s]" % c[9])
 for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
     try:
