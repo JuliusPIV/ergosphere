@@ -6,7 +6,8 @@
                                                  which browser.d/ modules may not reuse
   python3 -B ab.py summary <A-dir> <B-dir>    -> summary text on stdout;
                                                  exit 1 when a check passes on A and fails on B,
-                                                 or B's browser checks break or miss a check in ORDER or browser.d/
+                                                 or B's browser checks break or miss a check in ORDER or browser.d/,
+                                                 or a side reports a check that is not an object with ok and value
   python3 -B ab.py pidreuse <A.txt> <B.txt>   -> pid reuse rows (tests/pid_reuse_test.py output);
                                                  exit 1 unless B ran and passed every check
 Stdlib only.
@@ -202,12 +203,20 @@ def summary(adir, bdir):
     width = 36
     lines.append("")
     lines.append("%-14s %-*s %-*s %s" % ("check", width, "A", width, "B", "same"))
-    differ, regress = [], []
+    differ, regress, malformed = [], [], []
     for name in names:
         if name not in a and name not in b:
             continue
-        ca = a.get(name) or {"ok": False, "value": "not run"}
-        cb = b.get(name) or {"ok": False, "value": "not run"}
+        row = []
+        for label, side_checks in (("A", a), ("B", b)):
+            c = side_checks.get(name)
+            # Anything but an object with ok and value is a broken harness, not
+            # a result: show it as not reported and fail the run (#251).
+            if c and not (isinstance(c, dict) and "ok" in c and "value" in c):
+                malformed.append("%s %s=%s" % (label, name, json.dumps(c)[:40]))
+                c = {"ok": False, "value": "not reported"}
+            row.append(c or {"ok": False, "value": "not run"})
+        ca, cb = row
         cell = lambda c: ("%s %s" % ("PASS" if c["ok"] else "FAIL", c["value"]))[:width]
         same = ca == cb
         if not same:
@@ -224,8 +233,10 @@ def summary(adir, bdir):
         lines.append("REGRESSION: passes on A, fails on B: %s" % ", ".join(regress))
     for why in broken:
         lines.append("BROWSER FAILURE: %s" % why)
+    if malformed:
+        lines.append("BROKEN CHECK: reported malformed (not an object with ok and value): %s" % ", ".join(malformed))
     print("\n".join(lines))
-    return 1 if regress or broken else 0
+    return 1 if regress or broken or malformed else 0
 
 
 # Every check tests/pid_reuse_test.py runs, by name.  B must report each one:
