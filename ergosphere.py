@@ -6316,12 +6316,14 @@ class Handler(BaseHTTPRequestHandler):
         # Until the shutdown thread starts, any failure (EMFILE in the probe)
         # must clear RESTART, or the server serves on refusing every launch.
         try:
-            # The restarted server reads the file, so the reply must too.
+            # The restarted server reads the file, so the reply must too. A
+            # deleted file means what main's load_config falls back to
+            # (cwd-defaults.json or the defaults), not the copy in memory (#106).
             try:
                 with CONFIG_LOCK:
-                    saved = self._saved_config()
-            except ValueError as exc:
-                problem = ("bad config: %s" % exc)[:300]
+                    saved = load_config(migrate=False)
+            except SystemExit as exc:
+                problem = str(exc)[:300]
             else:
                 nxt = resolve_endpoint(argparse.Namespace(**vars(self.server.args)), saved)
                 problem = self._endpoint_problem(nxt.bind, nxt.port)

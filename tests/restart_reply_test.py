@@ -53,10 +53,14 @@ def check(exc_type):
 
 
 def main():
-    # The restart reads the config file; a missing one keeps the fake
-    # server's settings, whatever config the developer has.
+    # The restart reads the config file: one with the fake server's settings,
+    # whatever config the developer has, so the next port is the running one
+    # and nothing is probed.
     with tempfile.TemporaryDirectory() as tmp:
-        os.environ["ERGOSPHERE_CONFIG"] = os.path.join(tmp, "missing.json")
+        config = os.path.join(tmp, "ergosphere.json")
+        with open(config, "w") as handle:
+            handle.write('{"bind": "127.0.0.1", "port": 1}\n')
+        os.environ["ERGOSPHERE_CONFIG"] = config
         failures = check(BrokenPipeError) + check(ConnectionResetError)
     for failure in failures:
         print("FAIL: " + failure)
