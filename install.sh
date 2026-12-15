@@ -239,12 +239,23 @@ ask_port() {
   ARG_PORT=$PORT
 }
 
-# Prints "pid name" of a process listening on TCP port $1, when this user
-# can see its sockets, or nothing.
+# Prints "pid name" of a process listening on TCP port $2 at bind $1, when
+# this user can see its sockets, or nothing. A listener counts when its
+# address is the bind, the bind as IPv4-mapped IPv6, or a wildcard (0.0.0.0,
+# ::); for bind 0.0.0.0 every IPv4 or IPv4-mapped listener counts. The port
+# alone is not enough: another program may hold it on another address (#249).
 port_holder() {
   "$PYTHON" -I -c '
-import os, sys
-port, inodes = int(sys.argv[1]), set()
+import os, socket, struct, sys
+bind, port, inodes = sys.argv[1], int(sys.argv[2]), set()
+if bind == "localhost":
+    bind = "127.0.0.1"
+def addr(h):
+    # /proc/net/tcp* hold the address as 32-bit words in host byte order.
+    if len(h) == 8:
+        return socket.inet_ntop(socket.AF_INET, struct.pack("=I", int(h, 16)))
+    words = [int(h[i:i + 8], 16) for i in range(0, 32, 8)]
+    return socket.inet_ntop(socket.AF_INET6, struct.pack("=4I", *words))
 for t in ("/proc/net/tcp", "/proc/net/tcp6"):
     try:
         rows = open(t).read().splitlines()[1:]
@@ -252,7 +263,14 @@ for t in ("/proc/net/tcp", "/proc/net/tcp6"):
         continue
     for row in rows:
         c = row.split()
-        if len(c) > 9 and c[3] == "0A" and int(c[1].rsplit(":", 1)[1], 16) == port:
+        if len(c) <= 9 or c[3] != "0A":
+            continue
+        h, p = c[1].rsplit(":", 1)
+        if int(p, 16) != port:
+            continue
+        a = addr(h)
+        v4 = a[7:] if a.startswith("::ffff:") and "." in a else a
+        if v4 in (bind, "0.0.0.0", "::") or (bind == "0.0.0.0" and "." in v4):
             inodes.add("socket:[%s]" % c[9])
 for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
     try:
@@ -260,7 +278,7 @@ for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
             print(pid, open("/proc/%s/comm" % pid).read().strip())
             sys.exit(0)
     except OSError:
-        pass' "$1" 2>/dev/null </dev/null || true
+        pass' "$1" "$2" 2>/dev/null </dev/null || true
 }
 
 # True when BIND is 0.0.0.0 and the port is held on another address (say
@@ -321,7 +339,7 @@ port_taken() {
       HELD_BY="an Ergosphere installed in ${PROBE_SCRIPT%/ergosphere.py} (pid $PROBE_PID)"
       return 0 ;;
   esac
-  h=$(port_holder "$PORT")
+  h=$(port_holder "$BIND" "$PORT")
   if [[ -n "$h" ]]; then HELD_BY="pid ${h%% *} (${h#* })"; else HELD_BY="a program this user cannot see"; fi
   return 0
 }
