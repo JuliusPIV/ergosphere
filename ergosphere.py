@@ -6777,7 +6777,11 @@ class Handler(BaseHTTPRequestHandler):
         frag_op = None
         frag = b""
         try:
-            while not STOP.is_set():
+            # No STOP check here: a handler that left on STOP before kill_all
+            # ran shutdown detached first and its tab never got the ended
+            # frame (#254). Stay attached; the exit does not wait for this
+            # daemon thread.
+            while True:
                 opcode, payload, fin = self._read_frame()
                 if opcode == 9:
                     self._send_frame(0xA, payload)
