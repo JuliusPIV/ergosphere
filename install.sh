@@ -1334,7 +1334,7 @@ start_server() {
     printf 'start: restarting pid %s (no grok sessions): %s\n' "$PID" "$why"
     if [[ "$legacy" -eq 1 ]]; then
       # SIGTERM right after the restart reply: it wins over the pending
-      # restart from v0.2.3 on, so the server exits. Older ones re-exec anyway,
+      # restart since #46, so the server exits. Older ones re-exec anyway,
       # into the code just installed, which knows stop: ask that image once.
       kill "$PID" 2>/dev/null || true
       if ! wait_gone "$PID"; then
