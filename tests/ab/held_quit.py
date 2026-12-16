@@ -269,7 +269,11 @@ async function staleHold(page, sid) {
     await until(p, isHeld);
     const failed = new Promise(r => p.on('requestfailed', q => { if (q.url().includes('/holder')) r(); }));
     process.kill(Number(serverPid), 'SIGTERM');
-    await Promise.race([failed, sleep(WAIT)]);
+    // A failed /holder poll (within a second) or the deadline.  The deadline's
+    // timer is cleared: a pending timer keeps node running to its end (#270).
+    let deadline;
+    await Promise.race([failed, new Promise(r => { deadline = setTimeout(r, WAIT); })]);
+    clearTimeout(deadline);
     s = await look(p);
     ck('server_gone_no_quit', isHeld(s) && !s.quit, show(s));
     await holdEnd(pid);

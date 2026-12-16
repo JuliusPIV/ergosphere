@@ -13,6 +13,7 @@ set -u
 dir="$1" base="${2:-}"
 [ -n "${AB_OUT:-}" ] || { echo "run_checks.sh: AB_OUT is not set" >&2; exit 2; }
 mkdir -p "$AB_OUT/checks" || exit 2
+: >"$AB_OUT/checks/times" || exit 2
 log() { printf '%s run_checks.sh: %s\n' "$(date +%T)" "$*" >&2; }
 names() { [ -d "$1" ] && find "$1" -maxdepth 1 -type f -name '*.sh' -printf '%f\n' | LC_ALL=C sort; }
 rc=0
@@ -20,11 +21,14 @@ while IFS= read -r f; do
   [ -n "$f" ] || continue
   name="${f%.sh}" o="$AB_OUT/checks/${f%.sh}"
   log "$name: start"
-  src=0
+  src=0 t0=$SECONDS
   # Files, not a pipe: a server a check leaves behind would hold a pipe open.
   bash "$dir/$f" </dev/null >"$o.out" 2>"$o.err" || src=$?
-  log "$name: exit $src"
-  printf '\n[checks/%s]\n' "$name"
+  took=$((SECONDS - t0))
+  log "$name: exit $src after ${took}s"
+  # Wall time per check (#270): run.sh lists these at the top of summary.txt.
+  printf '%s %s\n' "$name" "$took" >>"$AB_OUT/checks/times"
+  printf '\n[checks/%s] %ss\n' "$name" "$took"
   cat "$o.out"
   if [ "$src" -gt 128 ]; then
     echo "CHECK FAILURE: checks/$name was killed by signal $((src - 128)) (see checks/$name.err)"; rc=1
