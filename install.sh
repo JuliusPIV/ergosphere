@@ -243,7 +243,7 @@ ask_port() {
 # this user can see its sockets, or nothing. A listener counts when its
 # address is the bind, the bind as IPv4-mapped IPv6, or a wildcard (0.0.0.0,
 # ::); for bind 0.0.0.0 every IPv4 or IPv4-mapped listener counts, and for
-# localhost 127.0.0.1 and ::1 both count (curl may reach either). The port
+# localhost 127.0.0.1 and ::1 both count (the probe may reach either). The port
 # alone is not enough: another program may hold it on another address (#249).
 port_holder() {
   "$PYTHON" -I -c '
