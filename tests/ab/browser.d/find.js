@@ -1,6 +1,6 @@
 // find (#76): Ctrl+Shift+F opens the session page's find box, and typing
-// selects a match on grok's screen.  The stand-in's last view line,
-// "line 399", is on screen once it has drawn at the page's size.
+// selects a match on grok's screen: "size=" in the stand-in's status line,
+// which is on its last row however far earlier checks scrolled it.
 require('../browser_d.js').add(__filename, async t => {
   const ctx = await t.b.newContext({viewport: {width: 1280, height: 800}});
   try {
@@ -14,10 +14,10 @@ require('../browser_d.js').add(__filename, async t => {
     await p.keyboard.press('Control+Shift+F');
     let r = await state();
     if (!r.open) return t.check(false, 'no find box');
-    await p.keyboard.type('LINE 399');
+    await p.keyboard.type('SIZE=');
     const end = Date.now() + t.WAIT;
-    while (r.sel.toLowerCase() !== 'line 399' && Date.now() < end) { await t.wait(25); r = await state(); }
-    return t.check(r.sel.toLowerCase() === 'line 399', `selected "${r.sel}" ${r.count}`);
+    while (r.sel.toLowerCase() !== 'size=' && Date.now() < end) { await t.wait(25); r = await state(); }
+    return t.check(r.sel.toLowerCase() === 'size=', `selected "${r.sel}" ${r.count}`);
   } finally {
     await ctx.close();
   }
