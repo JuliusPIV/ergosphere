@@ -45,7 +45,9 @@ def request(port, method, path, body=None):
 
 
 def health(port, deadline, not_started=None):
-    """The /health reply once the server answers (and, if given, has a new start time)."""
+    """The /health reply once the server answers (and, if given, has a new start time).
+    A reply cut off by the restart's exec (IncompleteRead, an HTTPException,
+    not an OSError) is a server not answering yet, like a refused connect (#265)."""
     while time.time() < deadline:
         try:
             status, data = request(port, "GET", "/health")
@@ -53,7 +55,7 @@ def health(port, deadline, not_started=None):
                 reply = json.loads(data)
                 if not_started is None or reply.get("started") != not_started:
                     return reply
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             pass
         time.sleep(0.1)
     return None
