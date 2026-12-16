@@ -4741,6 +4741,37 @@ term.attachCustomKeyEventHandler(function (ev) {
   return false;
 });
 var fit = new FitAddon.FitAddon();
+// Fits the terminal to its box, as fit.fit() but exact. The fit addon
+// divides by xterm 5.5's cell width, which is the row width, rounded to a
+// whole pixel, over the columns the terminal has: after a font change or a
+// resize those are the old columns, so a fit could land a column (or row)
+// short or 1px over (#117), and with rows exactly as wide as the box
+// floor(447 / (447 / 53)) is 52 in floating point, so refitting does not
+// help (#224). xterm draws n cells round(n * cell / dpr) CSS px long, with
+// the cell's own device size, so take as many as fit in the box the fit
+// addon measures.
+function fitTerm() {
+  try {
+    if (!fit.proposeDimensions()) return;
+    var core = term._core;
+    var cell = core._renderService.dimensions.device.cell;
+    var dpr = window.devicePixelRatio || 1;
+    var box = window.getComputedStyle(term.element.parentElement);
+    var pad = window.getComputedStyle(term.element);
+    var bar = term.options.scrollback === 0 ? 0 : core.viewport.scrollBarWidth;
+    var w = Math.max(0, parseInt(box.width)) - parseInt(pad.paddingLeft) - parseInt(pad.paddingRight) - bar;
+    var h = parseInt(box.height) - parseInt(pad.paddingTop) - parseInt(pad.paddingBottom);
+    var most = function (size, room, n) {
+      while (Math.round((n + 1) * size / dpr) <= room) n++;
+      return n;
+    };
+    var cols = most(cell.width, w, 2);
+    var rows = most(cell.height, h, 1);
+    if (cols === term.cols && rows === term.rows) return;
+    core._renderService.clear();
+    term.resize(cols, rows);
+  } catch (err) {}
+}
 var sock = null;
 var opened = false;
 var stopping = false;
@@ -5044,11 +5075,7 @@ function onPinchMove(ev) {
   var size = clampFontSize(Math.round(pinch.size0 * pinchDist(ev.touches) / pinch.d0));
   if (size === term.options.fontSize) return;
   term.options.fontSize = size;
-  // xterm 5.5's cell width is the row width, rounded to a whole pixel, over
-  // the columns it has. Right after a font change those are the old columns,
-  // so the first fit can land one column (or row) short, or 1px over (#117).
-  // The second fit measures at the new size; it does nothing when that agrees.
-  try { fit.fit(); fit.fit(); } catch (err) {}
+  fitTerm();
 }
 function onPinchEnd(ev) {
   if (ev.touches.length >= 2) return;
@@ -5083,7 +5110,7 @@ function followViewport() {
     root.setProperty("--vvh", h + "px");
   }
   if (!termOpened) return;
-  try { fit.fit(); } catch (err) {}
+  fitTerm();
 }
 window.addEventListener("resize", followViewport);
 if (window.visualViewport) {
@@ -5446,7 +5473,7 @@ function resumeSession(tries) {
   // held: another grok owns it; connect so /term shows that notice.
   // grok starts at this terminal's fitted size, not 80x24 (#58).
   ensureTerm();
-  try { fit.fit(); } catch (err) {}
+  fitTerm();
   fetch("/resume", {
     method: "POST",
     cache: "no-store",
@@ -5532,7 +5559,7 @@ function writeTerm(data) {
 }
 function connect() {
   ensureTerm();
-  try { fit.fit(); } catch (err) {}
+  fitTerm();
   sessionReady = false;
   failText = "";
   stateGen += 1;
@@ -5739,7 +5766,7 @@ function openAfterHolder(start) {
   }
   ensureTerm();
   // As the load path does (#52): only connect() and resize fit otherwise (#186).
-  try { fit.fit(); } catch (err) {}
+  fitTerm();
   showEnded();
 }
 function pollHold() {
@@ -5762,7 +5789,7 @@ if (!hold && running) { ensureTerm(); requestAnimationFrame(connect); }
 // fit otherwise) and ask to resume at once, not only on a click (#52).
 else if (!hold) {
   ensureTerm();
-  try { fit.fit(); } catch (err) {}
+  fitTerm();
   setSid(sid);
   if (unsaved) showUnsaved();
   else {
