@@ -473,28 +473,55 @@ print(runpy.run_path(sys.argv[1])["runtime_fingerprint"]())
   [[ "$PROBE_DIGEST" != "$digest" ]]
 }
 
-# restart_gate BIND:PORT. Asks the server there for a Settings restart, the
-# server's own zero-sessions gate: it counts its sessions under its launch
-# lock and, when there are none, refuses every launch from then on. Sets GATE
-# to ok, busy (GATE_SESSIONS is the server's count) or the error to show.
-restart_gate() {
-  local host=${1%:*} port=${1##*:} out code
+# settings_gate BIND:PORT stop|restart. Asks the server there for that
+# Settings action, the server's own zero-sessions gate: it counts its sessions
+# under its launch lock and, when there are none, refuses every launch from
+# then on. stop (#246) then exits; restart (for servers without stop)
+# re-execs. stop carries an expiry 5 s ahead while curl waits 10 s, so a
+# request still queued when the installer gives up is refused later, never
+# acted on. Sets GATE to ok, busy (GATE_SESSIONS is the server's count),
+# unknown (the server has no such action) or the error to show; GATE_NEXT is
+# the bind:port a restart reply names (where the re-exec'd server listens).
+settings_gate() {
+  local host=${1%:*} port=${1##*:} body out code
   if [[ "$host" == 0.0.0.0 ]]; then host=127.0.0.1; fi
-  GATE="no answer" GATE_SESSIONS=""
+  GATE="no answer" GATE_SESSIONS="" GATE_NEXT=""
+  body='{"action":"restart"}'
+  if [[ "$2" == stop ]]; then body="{\"action\":\"stop\",\"until\":$(( $(date +%s) + 5 ))}"; fi
   out=$("$CURL" --noproxy '*' -s --max-time 10 -w '\n%{http_code}' -H "Origin: http://${host}:${port}" \
-    -H 'Content-Type: application/json' --data '{"action":"restart"}' "http://${host}:${port}/settings") || return 0
+    -H 'Content-Type: application/json' --data "$body" "http://${host}:${port}/settings") || return 0
   code=${out##*$'\n'}
-  if [[ "$code" == 200 ]]; then GATE=ok; return 0; fi
   out=$(printf '%s' "${out%$'\n'*}" | "$PYTHON" -I -c '
 import json, sys
 d = json.load(sys.stdin)
 n = d.get("sessions")
-if type(n) is int and n > 0:
+if d.get("ok") is True:
+    b, p = d.get("bind"), d.get("port")
+    print("ok", "%s:%s" % (b, p) if b and p else "")
+elif type(n) is int and n > 0:
     print("busy", n)
+elif d.get("error") == "unknown action":
+    print("unknown")
 else:
     print("error", str(d.get("error") or "no reason given")[:200])
 ' 2>/dev/null) || out="error no JSON reply"
-  if [[ "$out" == busy* ]]; then GATE=busy GATE_SESSIONS=${out#busy }; else GATE="HTTP $code: ${out#error }"; fi
+  if [[ "$code" == 200 && "$out" == ok* ]]; then
+    GATE=ok GATE_NEXT=${out#ok}
+    GATE_NEXT=${GATE_NEXT# }
+    return 0
+  fi
+  case "$out" in
+    busy*) GATE=busy GATE_SESSIONS=${out#busy } ;;
+    unknown) GATE=unknown ;;
+    *) GATE="HTTP $code: ${out#error }" ;;
+  esac
+}
+
+# wait_gone PID: waits up to 10 s for it to exit; false when it is still there.
+wait_gone() {
+  local deadline=$((SECONDS + 10))
+  while kill -0 "$1" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.2; done
+  ! kill -0 "$1" 2>/dev/null
 }
 
 # cfg_py read AGENT AGENT_DIR | write BIND PORT SET_BIND SET_PORT AGENT AGENT_DIR
@@ -1248,7 +1275,7 @@ print(n if type(n) is int and n >= 0 else "")' 2>/dev/null) || kids=""
 # The server reads bind and port from ergosphere.json, so it runs with no
 # address arguments and without ERGOSPHERE_PORT, which would override the file.
 start_server() {
-  local out deadline at why=""
+  local out deadline at why="" legacy
   out=$(cd -- "$DEST" && unset ERGOSPHERE_PORT && "$PYTHON" ergosphere.py --check </dev/null 2>&1) ||
     fail install "ergosphere.py --check failed: ${out//$'\n'/; }"
   SRV_BIND=$BIND SRV_PORT=$PORT
@@ -1281,8 +1308,11 @@ start_server() {
     fi
     # A restart kills its grok sessions, so only restart a server that has
     # none. The server decides and then takes no new session (#63); a count
-    # taken here could miss a session started before the kill.
-    restart_gate "$at"
+    # taken here could miss a session started before the kill. stop (#246)
+    # makes it exit and never re-exec; a release without stop gets restart.
+    settings_gate "$at" stop
+    legacy=0
+    if [[ "$GATE" == unknown ]]; then legacy=1; settings_gate "$at" restart; fi
     if [[ "$GATE" == busy ]]; then
       local noun="grok sessions"
       if [[ "$GATE_SESSIONS" -eq 1 ]]; then noun="grok session"; fi
@@ -1291,20 +1321,28 @@ start_server() {
       printf 'start: already running, pid %s, not restarted (%s %s open): %s\n' "$PID" "$GATE_SESSIONS" "$noun" "$why"
       return 0
     fi
-    # No answer in 10 s: the request may still be queued there. If the server
-    # handles it later it still counts its sessions first, so the only thing
-    # that can happen is a Settings restart of an idle server.
+    # No answer in 10 s: the request may still be queued there. A stop
+    # request has expired by then and is refused. A legacy restart request is
+    # still counted against the sessions, so at most an idle server restarts.
+    if [[ "$GATE" == "no answer" && "$legacy" -eq 0 ]]; then
+      fail start "pid $PID on $at did not answer the stop request in 10 s; nothing was stopped, and the request expires, so it keeps running as it is (rerun this installer)"
+    fi
     if [[ "$GATE" == "no answer" ]]; then
       fail start "pid $PID on $at did not answer the restart request in 10 s; nothing was stopped, but it may still restart itself on the new code if it has no grok sessions when it gets to the request (rerun this installer after that)"
     fi
     [[ "$GATE" == ok ]] || fail start "pid $PID on $at did not agree to stop ($GATE); it was left running"
-    # SIGTERM right after the reply: it wins over the pending restart, so the
-    # server exits instead of starting itself again.
     printf 'start: restarting pid %s (no grok sessions): %s\n' "$PID" "$why"
-    kill "$PID" 2>/dev/null || true
-    deadline=$((SECONDS + 10))
-    while kill -0 "$PID" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.2; done
-    if kill -0 "$PID" 2>/dev/null; then fail start "pid $PID did not stop; it was left running"; fi
+    if [[ "$legacy" -eq 1 ]]; then
+      # SIGTERM right after the restart reply: it wins over the pending
+      # restart from v0.2.3 on, so the server exits. Older ones re-exec anyway,
+      # into the code just installed, which knows stop: ask that image once.
+      kill "$PID" 2>/dev/null || true
+      if ! wait_gone "$PID"; then
+        settings_gate "${GATE_NEXT:-$at}" stop
+        [[ "$GATE" == ok ]] || fail start "pid $PID did not stop after the restart request and then refused to stop ($GATE); it was left running"
+      fi
+    fi
+    wait_gone "$PID" || fail start "pid $PID did not stop; it was left running"
     CHANGED+=("stopped old server $PID")
     probe "$BIND" "$PORT"
   fi

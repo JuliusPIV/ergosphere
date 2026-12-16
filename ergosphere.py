@@ -6229,6 +6229,9 @@ class Handler(BaseHTTPRequestHandler):
         if action == "restart":
             self._settings_restart()
             return
+        if action == "stop":
+            self._settings_stop(obj.get("until"))
+            return
         try:
             if action == "server":
                 bind = obj.get("bind")
@@ -6338,6 +6341,44 @@ class Handler(BaseHTTPRequestHandler):
         # gone and the reply raises, or the server serves on refusing launches.
         try:
             self._json(200, {"ok": True, "bind": nxt.bind, "port": nxt.port})
+        finally:
+            self.close_connection = True
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    def _settings_stop(self, until):
+        # The installer's stop (#246): only with zero grok sessions, and the
+        # server exits instead of re-exec'ing, so no SIGTERM race is left.
+        # `until` (epoch seconds) is when the caller stops waiting: a request
+        # that sat queued behind a stalled server past it is refused, not
+        # acted on long after the caller reported "no answer".
+        if type(until) not in (int, float) or until != until or until in (float("inf"), float("-inf")):
+            self._json(400, {"ok": False, "error": "until must be a number (epoch seconds)"})
+            return
+        with LIVE_LOCK:
+            pending = RESTART.is_set() or STOP.is_set()
+            busy = len(STARTING) + sum(1 for live in LIVE.values() if live_state(live))
+            expired = time.time() > until
+            if not (pending or busy or expired):
+                # RESTART refuses every later launch; STOP makes serve exit.
+                RESTART.set()
+                STOP.set()
+        if pending:
+            self._json(409, {"ok": False, "error": "a restart is already under way"})
+            return
+        if busy:
+            self._json(409, {
+                "ok": False,
+                "sessions": busy,
+                "error": "%d grok %s running; stop needs zero" % (busy, "session" if busy == 1 else "sessions"),
+            })
+            return
+        if expired:
+            print("stop request expired; not stopping", flush=True)
+            self._json(409, {"ok": False, "error": "stop request expired; not stopping"})
+            return
+        print("stop requested", flush=True)
+        try:
+            self._json(200, {"ok": True, "pid": os.getpid()})
         finally:
             self.close_connection = True
             threading.Thread(target=self.server.shutdown, daemon=True).start()

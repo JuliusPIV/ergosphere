@@ -9,8 +9,9 @@
 #   2. end:    the only session ends there -> the server is restarted;
 #   3. restart: a Settings restart re-execs the server there (same pid) ->
 #      the server is restarted;
-#   4. stall:  the server is stopped (SIGSTOP) as the restart request goes
-#      out -> the installer stops nothing and says it may restart itself.
+#   4. stall:  the server is stopped (SIGSTOP) as the stop request goes
+#      out -> the installer stops nothing; resumed, the server refuses the
+#      expired request and keeps serving (#246).
 # A Quit in progress is not a case here: the server counts a stopping
 # session as busy, the same as a running one.
 #
@@ -224,9 +225,10 @@ else
   printf '%s\n' "$out" | tail -n 15
 fi
 
-# 4. The restart request gets no answer in 10 s (server stopped, request
-# queued): the installer stops nothing and says the server may still restart
-# itself; resumed, the idle server does a Settings restart on its own.
+# 4. The stop request gets no answer in 10 s (server stopped, request
+# queued): the installer stops nothing and says so; resumed, the server
+# refuses the expired request (#246) and keeps serving as it was (before
+# #246 it restarted itself on the new code once resumed).
 pid_before=$(pid_now)
 track "$pid_before"
 started=$("$real_curl" --noproxy '*' -s --max-time 3 "http://127.0.0.1:$port/health" |
@@ -234,16 +236,19 @@ started=$("$real_curl" --noproxy '*' -s --max-time 3 "http://127.0.0.1:$port/hea
 out=$(inst v1 stall); rc=$?
 track "$(field pid "$out")"
 if [[ -s "$work/stopped.pid" ]]; then kill -CONT "$(cat "$work/stopped.pid")"; fi
+# Wait for the server to handle the queued request: it logs the refusal, or
+# it restarts (a new start time on /health).
 now=""
 for _ in $(seq 150); do
   now=$("$real_curl" --noproxy '*' -s --max-time 3 "http://127.0.0.1:$port/health" |
     python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["pid"], d["started"])' 2>/dev/null)
   [[ -n "$now" && "$now" != "$pid_before $started" ]] && break
+  grep -q 'stop request expired' "$dest/ergosphere.log" 2>/dev/null && break
   sleep 0.1
 done
-if hooked stall && [[ "$rc" -ne 0 && "$out" == *"did not answer the restart request"*"may still restart itself"* &&
-      "$now" == "$pid_before "* && "$now" != "$pid_before $started" ]]; then
-  ok "stall: no answer reported, pid $pid_before restarted itself once resumed"
+if hooked stall && [[ "$rc" -ne 0 && "$out" == *"did not answer the stop request"*"request expires"* &&
+      "$now" == "$pid_before $started" ]] && grep -q 'stop request expired' "$dest/ergosphere.log"; then
+  ok "stall: no answer reported, pid $pid_before refused the expired request and kept serving"
 else
   bad "stall: rc $rc, hook $(hooked stall && echo ran || echo 'never ran'), /health '$now' (was '$pid_before $started')"
   printf '%s\n' "$out" | grep -m3 -E 'failed|start:'
