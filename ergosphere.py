@@ -5236,6 +5236,19 @@ function openLink(u) {
   }
   showLink(parsed.href);
 }
+// A long link is shortened in the path only: the whole scheme://host[:port]
+// always shows (#233), so two links on different hosts never look the same.
+// The tail shows too, so two long links with one prefix look different.
+function linkLabel(href) {
+  if (href.length <= 72) return href;
+  var cut = href.indexOf("/", href.indexOf("//") + 2);
+  var head = cut < 0 ? href : href.slice(0, cut);
+  var rest = href.slice(head.length);
+  var room = Math.max(33, 72 - head.length);
+  if (rest.length <= room) return href;
+  // At least the "/" stays, so the host visibly ends before the "...".
+  return head + rest.slice(0, Math.max(1, room - 33)) + "..." + rest.slice(-30);
+}
 function showLink(href) {
   linkPending = null;
   var a = document.createElement("a");
@@ -5243,8 +5256,7 @@ function showLink(href) {
   a.target = "_blank";
   a.rel = "noopener noreferrer";
   a.style.textDecoration = "underline";
-  // Host and tail both show, so two long links with one prefix look different.
-  a.textContent = href.length > 72 ? href.slice(0, 40) + "..." + href.slice(-30) : href;
+  a.textContent = linkLabel(href);
   a.title = "Open " + href + " in a new tab";
   linkBox.textContent = " | Open link: ";
   linkBox.appendChild(a);
