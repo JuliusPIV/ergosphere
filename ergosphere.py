@@ -4583,8 +4583,15 @@ html, body { height: 100%; margin: 0; background: #111; color: #ddd; font: 14px 
 #bar a { color: #ddd; }
 #version { position: absolute; top: 0; right: 0.6rem; height: 28px; line-height: 28px; font-size: 11px; color: #ddd; }
 #bar { padding-right: 4rem; }
-#stop { font: 14px/1.45 ui-monospace, monospace; color: #fff; background: #000; border: 1px solid #fff; padding: 0 0.5rem; cursor: pointer; }
-#stop:hover, #stop:focus { background: #fff; color: #000; outline: none; }
+#stop, #find-open, #find-box button { font: 14px/1.45 ui-monospace, monospace; color: #fff; background: #000; border: 1px solid #fff; padding: 0 0.5rem; cursor: pointer; }
+/* The find box (#76) floats over the terminal's top right corner, so it
+   never changes the terminal's size. */
+#find-box { position: absolute; z-index: 7; top: 0.4rem; right: 0.6rem; max-width: calc(100% - 1.2rem); box-sizing: border-box; display: flex; gap: 0.4rem; align-items: center; background: #000; color: #fff; border: 1px solid #fff; padding: 0.3rem 0.5rem; font: 14px/1.45 ui-monospace, monospace; }
+#find-box[hidden] { display: none; }
+#find-q { font: inherit; color: #fff; background: #111; border: 1px solid #888; width: 14rem; min-width: 0; flex: 1 1 auto; }
+#find-count { white-space: nowrap; }
+#find-box button:hover, #find-box button:focus { background: #fff; color: #000; outline: none; }
+#stop:hover, #stop:focus, #find-open:hover, #find-open:focus { background: #fff; color: #000; outline: none; }
 #resume-ask { position: absolute; z-index: 6; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 36rem; max-width: calc(100% - 2rem); box-sizing: border-box; background: #000; color: #fff; border: 1px solid #fff; padding: 0.8rem 1rem; font: 14px/1.45 ui-monospace, monospace; }
 #resume-ask[hidden] { display: none; }
 #resume-ask button { font: inherit; color: #fff; background: #000; border: 1px solid #fff; margin: 0.6rem 0.6rem 0 0; }
@@ -4636,9 +4643,9 @@ body { position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); }
 </style>
 </head>
 <body>
-<div id="bar"><a href="/">← Session List</a> | <button id="stop" type="button"@@STOP_ATTR@@>Quit</button> | <span id="status">@@STATUS@@</span><span id="link" hidden></span> <a id="fresh" href="/" hidden>Start a new session</a> | <span id="title"@@TITLE_ATTR@@>@@TITLE@@</span><span id="title-gap"@@GAP_ATTR@@> | </span><span id="sid">Session ID: @@SID_TEXT@@</span></div>
+<div id="bar"><a href="/">← Session List</a> | <button id="find-open" type="button" title="Find (Ctrl+Shift+F)">Find</button> | <button id="stop" type="button"@@STOP_ATTR@@>Quit</button> | <span id="status">@@STATUS@@</span><span id="link" hidden></span> <a id="fresh" href="/" hidden>Start a new session</a> | <span id="title"@@TITLE_ATTR@@>@@TITLE@@</span><span id="title-gap"@@GAP_ATTR@@> | </span><span id="sid">Session ID: @@SID_TEXT@@</span></div>
 <div id="version">v@@VERSION@@</div>
-<div id="wrap"><div id="stage"><div id="resume-ask" hidden><div>Resume this session?</div><button type="button" id="resume-yes">Resume</button><button type="button" id="resume-no">Cancel</button></div><div id="busy"><div id="busy-text">@@NOTICE@@</div><a id="open-there" hidden>Open it there</a><button id="take" type="button"@@BUTTON_ATTR@@>@@BUTTON_LABEL@@</button> <button id="hide" type="button" hidden>Hide</button> <a id="busy-back" href="/" hidden>Back</a></div><div id="term"></div></div></div>
+<div id="wrap"><div id="stage"><div id="resume-ask" hidden><div>Resume this session?</div><button type="button" id="resume-yes">Resume</button><button type="button" id="resume-no">Cancel</button></div><div id="busy"><div id="busy-text">@@NOTICE@@</div><a id="open-there" hidden>Open it there</a><button id="take" type="button"@@BUTTON_ATTR@@>@@BUTTON_LABEL@@</button> <button id="hide" type="button" hidden>Hide</button> <a id="busy-back" href="/" hidden>Back</a></div><div id="find-box" hidden><input id="find-q" type="text" placeholder="Find" autocomplete="off" spellcheck="false" aria-label="Find in this session"><span id="find-count"></span><button type="button" id="find-prev" title="Previous (Shift+Enter)">&uarr;</button><button type="button" id="find-next" title="Next (Enter)">&darr;</button><button type="button" id="find-close" title="Close (Esc)">&times;</button></div><div id="term"></div></div></div>
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>
 <script>
@@ -4797,7 +4804,11 @@ term.onResize(function (size) {
   if (!sock || sock.readyState !== 1 || !size) return;
   sock.send(JSON.stringify({type: "resize", cols: size.cols, rows: size.rows}));
 });
+// A match the find box selects is not copied: term.select fires this
+// synchronously while findSelecting is set.
+var findSelecting = false;
 term.onSelectionChange(function () {
+  if (findSelecting) return;
   var text = "";
   try { text = term.getSelection(); } catch (err) { return; }
   if (!text) return;
@@ -4808,6 +4819,138 @@ term.onSelectionChange(function () {
     if (pending && typeof pending.catch === "function") pending.catch(function () {});
   } catch (err) {}
 });
+// Find (#76): the browser's own find cannot see xterm's text. The box
+// searches the active buffer: what is on screen and, on the normal screen,
+// xterm's scrollback. grok's alternate screen has no scrollback; its history
+// is grok's to scroll. Ctrl+Shift+F opens it, since grok binds Ctrl+F.
+var findBox = document.getElementById("find-box");
+var findInput = document.getElementById("find-q");
+var findCount = document.getElementById("find-count");
+var findAt = null;
+// Every match, top to bottom, case-insensitive, as {row, col, len} in buffer
+// cells. A wrapped line is searched as one, so a match may cross its edge.
+function findMatches(q) {
+  var out = [];
+  if (!q || !termOpened) return out;
+  var needle = q.toLowerCase();
+  var buf = term.buffer.active;
+  var cols = term.cols;
+  var cell = buf.getNullCell();
+  var y = 0;
+  while (y < buf.length) {
+    var text = "";
+    var cells = [];
+    var row = y;
+    var next = null;
+    do {
+      var line = buf.getLine(row);
+      if (!line) break;
+      var width = Math.min(cols, line.length);
+      for (var x = 0; x < width; x++) {
+        line.getCell(x, cell);
+        var w = cell.getWidth();
+        // 0 is the right half of a wide character, drawn by the cell before.
+        if (!w) continue;
+        var ch = (cell.getChars() || " ").toLowerCase();
+        for (var k = 0; k < ch.length; k++) {
+          text += ch[k];
+          cells.push({row: row, col: x, w: w});
+        }
+      }
+      row++;
+      next = buf.getLine(row);
+    } while (next && next.isWrapped);
+    var from = 0;
+    var i;
+    while ((i = text.indexOf(needle, from)) !== -1) {
+      var a = cells[i];
+      var z = cells[i + needle.length - 1];
+      out.push({row: a.row, col: a.col, len: (z.row - a.row) * cols + z.col + z.w - a.col});
+      from = i + 1;
+    }
+    y = Math.max(row, y + 1);
+  }
+  return out;
+}
+function findAfter(m, at) {
+  return m.row > at.row || (m.row === at.row && m.col > at.col);
+}
+// Selects the next match (dir 1) or the one before (dir -1) and scrolls it
+// into view. A new search starts at the top of what is on screen.
+function findGo(dir) {
+  var q = findInput.value;
+  var all = findMatches(q);
+  if (!all.length) {
+    findAt = null;
+    try { term.clearSelection(); } catch (err) {}
+    findCount.textContent = q ? "No matches" : "";
+    return;
+  }
+  var buf = term.buffer.active;
+  var pick = -1;
+  var i;
+  if (!findAt) {
+    for (i = 0; i < all.length && pick < 0; i++) if (all[i].row >= buf.viewportY) pick = i;
+    if (pick < 0) pick = all.length - 1;
+  } else if (dir > 0) {
+    for (i = 0; i < all.length && pick < 0; i++) if (findAfter(all[i], findAt)) pick = i;
+    if (pick < 0) pick = 0;
+  } else {
+    for (i = all.length - 1; i >= 0 && pick < 0; i--) if (findAfter(findAt, all[i])) pick = i;
+    if (pick < 0) pick = all.length - 1;
+  }
+  var m = all[pick];
+  findAt = {row: m.row, col: m.col};
+  findSelecting = true;
+  try { term.select(m.col, m.row, m.len); } finally { findSelecting = false; }
+  if (m.row < buf.viewportY || m.row >= buf.viewportY + term.rows) {
+    term.scrollToLine(Math.max(0, m.row - Math.floor(term.rows / 2)));
+  }
+  findCount.textContent = (pick + 1) + " of " + all.length;
+}
+function openFind() {
+  findBox.hidden = false;
+  findInput.focus();
+  findInput.select();
+}
+// Closing drops the match's selection, so Ctrl+C reaches grok again. An
+// ended page keeps focus off the terminal: focusing it asks to resume.
+function closeFind() {
+  findBox.hidden = true;
+  findAt = null;
+  findCount.textContent = "";
+  if (!termOpened) return;
+  try { term.clearSelection(); } catch (err) {}
+  if (!ended) term.focus();
+}
+// The capture phase sees the key before xterm's textarea, so grok never gets
+// it (it would read Ctrl+Shift+F as Ctrl+F). Letters as the Ctrl+C check.
+window.addEventListener("keydown", function (ev) {
+  if (!ev.ctrlKey || !ev.shiftKey || ev.altKey || ev.metaKey) return;
+  var isF = ev.key === "f" || ev.key === "F" ||
+    (ev.code === "KeyF" && !/^[A-Za-z]$/.test(ev.key || ""));
+  if (!isF) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  openFind();
+}, true);
+findInput.addEventListener("input", function () {
+  findAt = null;
+  findGo(1);
+});
+findInput.addEventListener("keydown", function (ev) {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    findGo(ev.shiftKey ? -1 : 1);
+  } else if (ev.key === "Escape") {
+    ev.preventDefault();
+    closeFind();
+  }
+});
+document.getElementById("find-open").addEventListener("click", openFind);
+document.getElementById("find-next").addEventListener("click", function () { findGo(1); });
+document.getElementById("find-prev").addEventListener("click", function () { findGo(-1); });
+document.getElementById("find-close").addEventListener("click", closeFind);
 // Mouse modes are stripped, so xterm never encodes the wheel. A notch is
 // still the SGR report mode 1006 would have produced: button 64 up, 65 down.
 // A left click that stays in one cell is the same encoder's press (M) and
