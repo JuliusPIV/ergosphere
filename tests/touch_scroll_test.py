@@ -196,12 +196,26 @@ async function normalScreen(p) {
 const viewTop = p => p.evaluate(() => term.buffer.active.viewportY);
 // One finger: down, a single move event, up at once; then wait until the
 // fling has stopped. Returns what the move alone sent and whether it stopped.
+// The page times the gesture with Date.now(): the move's speed, and a lift
+// more than 80 ms after the last move starts no fling. On a loaded host the
+// CDP round trips alone can take longer than that (#269), so the page's
+// Date.now() is held still for this gesture and moved by the test: move 30 ms
+// after the touch, lift 16 ms after the move, however long the calls take.
+// The fling itself runs on animation frames, in real time.
 async function oneMove(p, cdp, x, ya, yb) {
+  await p.evaluate(() => { const real = Date.now; let t = real();
+    window.CLOCK = {real, tick: ms => { t += ms; }}; Date.now = () => t; });
+  const tick = ms => p.evaluate(ms => CLOCK.tick(ms), ms);
   await cdp.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x, y: ya}]});
-  await wait(30);
+  await tick(30);
   await cdp.send('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: [{x, y: yb}]});
+  await until(p, () => !!touch && touch.scrolling);
   const moveSent = await p.evaluate(() => SENT.join(''));
+  await tick(16);
   await cdp.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+  // The page has seen the lift once it drops the touch; then real time again.
+  await until(p, () => touch === null);
+  await p.evaluate(() => { Date.now = CLOCK.real; });
   return {moveSent, settled: await flingStopped(p)};
 }
 (async () => {
