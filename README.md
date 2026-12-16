@@ -315,7 +315,6 @@ Plans, not promises. Items are ordered roughly by priority, and each one is tagg
 
 | Item | Type | What changes | Issue |
 | --- | --- | --- | --- |
-| **Smaller "Resume this session" prompt** | 🧭 Usability | The prompt shown for a stopped session takes less of the screen. | [#53](https://github.com/JuliusPIV/ergosphere/issues/53) |
 | **Resume prompt opens by itself** | 🧭 Usability | Opening a stopped session shows the resume prompt straight away instead of an empty terminal. | [#52](https://github.com/JuliusPIV/ergosphere/issues/52) |
 | **Sessions whose folder was deleted** | 🐛 Bug fix | The list marks them and explains why they cannot resume, and offers another folder, instead of failing with an error. | [#43](https://github.com/JuliusPIV/ergosphere/issues/43) |
 

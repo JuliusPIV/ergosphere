@@ -4585,10 +4585,15 @@ html, body { height: 100%; margin: 0; background: #111; color: #ddd; font: 14px 
 #bar { padding-right: 4rem; }
 #stop { font: 14px/1.45 ui-monospace, monospace; color: #fff; background: #000; border: 1px solid #fff; padding: 0 0.5rem; cursor: pointer; }
 #stop:hover, #stop:focus { background: #fff; color: #000; outline: none; }
-#resume-ask { position: absolute; z-index: 6; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 36rem; max-width: calc(100% - 2rem); box-sizing: border-box; background: #000; color: #fff; border: 1px solid #fff; padding: 0.8rem 1rem; font: 14px/1.45 ui-monospace, monospace; }
+/* "Session stopped" is a slim bar over the terminal's top edge, so the
+   last screen stays readable (#53).  Outside its buttons it lets clicks
+   through.  It stays off the page bar, whose Resume and Quit stay reachable,
+   and out of the layout, so the terminal keeps its fitted size. */
+#resume-ask { position: absolute; z-index: 6; left: 0; right: 0; top: 0; box-sizing: border-box; display: flex; align-items: center; gap: 0.6rem; padding: 1px 0.6rem; background: #000; color: #fff; border-bottom: 1px solid #fff; font: 14px/1.45 ui-monospace, monospace; white-space: nowrap; overflow: hidden; pointer-events: none; }
 #resume-ask[hidden] { display: none; }
-#resume-ask button { font: inherit; color: #fff; background: #000; border: 1px solid #fff; margin: 0.6rem 0.6rem 0 0; }
-#resume-ask button:focus { background: #fff; color: #000; }
+#resume-ask span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#resume-ask button, #resume-ask a { flex: none; font: inherit; color: #fff; background: #000; border: 1px solid #fff; padding: 0 0.5rem; text-decoration: none; cursor: pointer; pointer-events: auto; }
+#resume-ask button:focus, #resume-ask a:focus, #resume-ask button:hover, #resume-ask a:hover { background: #fff; color: #000; outline: none; }
 #wrap { height: calc(100vh - 28px); display: flex; }
 #stage { position: relative; flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
 @@BUSY_CSS@@
@@ -4638,7 +4643,7 @@ body { position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); }
 <body>
 <div id="bar"><a href="/">← Session List</a> | <button id="stop" type="button"@@STOP_ATTR@@>Quit</button> | <span id="status">@@STATUS@@</span><span id="link" hidden></span> <a id="fresh" href="/" hidden>Start a new session</a> | <span id="title"@@TITLE_ATTR@@>@@TITLE@@</span><span id="title-gap"@@GAP_ATTR@@> | </span><span id="sid">Session ID: @@SID_TEXT@@</span></div>
 <div id="version">v@@VERSION@@</div>
-<div id="wrap"><div id="stage"><div id="resume-ask" hidden><div>Resume this session?</div><button type="button" id="resume-yes">Resume</button><button type="button" id="resume-no">Cancel</button></div><div id="busy"><div id="busy-text">@@NOTICE@@</div><a id="open-there" hidden>Open it there</a><button id="take" type="button"@@BUTTON_ATTR@@>@@BUTTON_LABEL@@</button> <button id="hide" type="button" hidden>Hide</button> <a id="busy-back" href="/" hidden>Back</a></div><div id="term"></div></div></div>
+<div id="wrap"><div id="stage"><div id="resume-ask" role="dialog" aria-label="Session stopped" hidden><span>Session stopped</span><button type="button" id="resume-yes">Resume</button><a id="resume-back" href="/">Back</a></div><div id="busy"><div id="busy-text">@@NOTICE@@</div><a id="open-there" hidden>Open it there</a><button id="take" type="button"@@BUTTON_ATTR@@>@@BUTTON_LABEL@@</button> <button id="hide" type="button" hidden>Hide</button> <a id="busy-back" href="/" hidden>Back</a></div><div id="term"></div></div></div>
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>
 <script>
@@ -5126,9 +5131,6 @@ document.getElementById("resume-yes").addEventListener("click", function () {
   if (!resumeAskOpen()) return;
   closeResumeAsk();
   resumeSession();
-});
-document.getElementById("resume-no").addEventListener("click", function () {
-  closeResumeAsk();
 });
 document.getElementById("term").addEventListener("click", function (ev) {
   if (!ended) {
