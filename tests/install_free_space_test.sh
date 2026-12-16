@@ -12,17 +12,49 @@ trap 'rm -rf -- "$work"' EXIT
 
 mkdir -p "$work/empty"
 sed -n '/^free_kib()/,/^}/p' "$repo/install.sh" >"$work/fn.sh"
-want=$(( $(stat -f -c '%a * %S' -- "$work") / 1024 ))
-
 bash_bin=$(command -v bash)
+
+# On the real filesystem free_kib must print a number. Its value is not
+# compared with a second read: other writers on a shared disk move free space
+# between two reads by any amount (issue 259).
 # shellcheck disable=SC2016  # $1 and $2 are expanded by the inner bash
 got=$(PYTHON=$(command -v python3) PATH="$work/empty" "$bash_bin" -c 'source "$1"; free_kib "$2"' _ "$work/fn.sh" "$work")
-# The filesystem is live: allow a few MiB of drift between the two reads.
-if [[ ! "$got" =~ ^[0-9]+$ ]] || (( got - want > 4096 || want - got > 4096 )); then
-  echo "FAIL: free_kib printed '$got', want about $want (stat -f)"
+if [[ ! "$got" =~ ^[0-9]+$ ]]; then
+  echo "FAIL: free_kib printed '$got' on the real filesystem, want a number of KiB"
   exit 1
 fi
 echo "ok:   free_kib reports $got KiB available with no stat, df or awk on PATH"
+
+# The value, checked against fixed statvfs numbers so no other writer can move
+# it. userpy runs the real python3 as a non-root user (euid 1000) whose
+# os.statvfs reports, only for the folder asked about, 12345 blocks free to
+# non-root (f_bavail), 99999 free in all (f_bfree), 2048-byte fragments
+# (f_frsize) and 8192-byte blocks (f_bsize). Want f_bavail * f_frsize / 1024.
+cat >"$work/userpy" <<EOF
+#!$(command -v python3) -I
+import os, sys
+args = sys.argv[1:]
+i = args.index("-c")
+want = os.path.realpath(sys.argv[-1])
+class Fixed:
+    f_bavail, f_bfree, f_frsize, f_bsize = 12345, 99999, 2048, 8192
+def statvfs(p):
+    if os.path.realpath(p) != want:
+        raise OSError("statvfs asked about %r, not %r" % (p, want))
+    return Fixed()
+os.statvfs = statvfs
+os.geteuid = lambda: 1000
+sys.argv = ["-c"] + args[i + 2:]
+exec(compile(args[i + 1], "<string>", "exec"), {"__name__": "__main__"})
+EOF
+chmod +x "$work/userpy"
+# shellcheck disable=SC2016  # $1 and $2 are expanded by the inner bash
+got=$(PYTHON="$work/userpy" PATH="$work/empty" "$bash_bin" -c 'source "$1"; free_kib "$2"' _ "$work/fn.sh" "$work")
+if [[ "$got" != 24690 ]]; then
+  echo "FAIL: free_kib as non-root printed '$got' KiB, want 24690 (f_bavail 12345 * f_frsize 2048 / 1024)"
+  exit 1
+fi
+echo "ok:   free_kib as non-root counts f_bavail in f_frsize units (24690 KiB)"
 
 # Run as root (supported: ports below 1024), the copy may use the blocks the
 # filesystem reserves for root (review finding on PR 197). rootpy runs the
