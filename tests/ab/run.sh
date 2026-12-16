@@ -22,6 +22,10 @@ done
 mkdir -p "$AB_OUT" || exit 2
 
 log() { printf '%s run.sh: %s\n' "$(date +%T)" "$*" >&2; }
+# Wall time per section (#270), listed at the top of summary.txt so a slow new
+# check shows in review, not as a 600 s timeout later.
+times="" t0=$SECONDS
+took() { times="${times:+$times, }$1 $((SECONDS - t0))s"; t0=$SECONDS; }
 
 # Playwright and a browser: found here, not installed (the sandbox has no network).
 pw_path="${NODE_PATH:-}"
@@ -90,8 +94,8 @@ run_side() { # label code-dir port
   log "$label: browser $(cat "$w/browser.json")"
 }
 
-run_side A "$AB_A_DIR" "$AB_PORT_A"
-run_side B "$AB_B_DIR" "$AB_PORT_B"
+run_side A "$AB_A_DIR" "$AB_PORT_A"; took side_A
+run_side B "$AB_B_DIR" "$AB_PORT_B"; took side_B
 rc=0
 python3 -B "$HERE/ab.py" summary "$AB_OUT/A" "$AB_OUT/B" >"$AB_OUT/summary.txt" || rc=$?
 # Issue #113: a side that never started, or an A that passed nothing, means
@@ -127,8 +131,10 @@ for side in A B; do
   out="$(ERGOSPHERE_TEST_PORT="${!port}" python3 -B "$HERE/../vendor_snapshot_test.py" "${!dir}" 2>&1)" || { [ "$side" = B ] && rc=1; }
   printf '%s: %s\n' "$side" "$(printf '%s\n' "$out" | grep -E '^(PASS|FAIL)' | grep -v 'server output' | tr '\n' ' ')" >>"$AB_OUT/summary.txt"
 done
+took vendor_snapshot
 # Issue #150: install --bind 0.0.0.0 while the port is held on 127.0.0.2.
 bash "$HERE/install_bind_any.sh" >>"$AB_OUT/summary.txt" || rc=1
+took install_bind_any
 # Issues #148 and #191: quitting a holder grok whose pid is reused.  B's
 # tests/pid_reuse_test.py (stand-ins in a private pid namespace) against each
 # side's ergosphere.py.  B must exit 0 and report every check in ab.py
@@ -142,6 +148,7 @@ for side in A B; do
   echo "exit: $prc" >>"$AB_OUT/pidreuse-$side.txt"
 done
 python3 -B "$HERE/ab.py" pidreuse "$AB_OUT/pidreuse-A.txt" "$AB_OUT/pidreuse-B.txt" >>"$AB_OUT/summary.txt" || rc=1
+took pid_reuse
 # Issue #70: log writes blocked (full stdout pipe), on each side's port again.
 for side in A B; do
   dir=AB_${side}_DIR port=AB_PORT_${side}
@@ -150,18 +157,25 @@ for side in A B; do
   python3 -B "$HERE/blocked_log.py" run "${!dir}" "${!port}" "$AB_OUT/log-$side" >"$AB_OUT/log-$side.json" 2>"$AB_OUT/log-$side.err"
 done
 python3 -B "$HERE/blocked_log.py" summary "$AB_OUT/log-A.json" "$AB_OUT/log-B.json" >>"$AB_OUT/summary.txt" || rc=1
+took blocked_log
 # Issue #97: what each side's install.sh copies into the install dir.
 bash "$HERE/install_files.sh" >>"$AB_OUT/summary.txt" || rc=1
+took install_files
 # Issue #140: --check stops where the real run stops and says what it does with the server.
 bash "$HERE/install_check_plan.sh" >>"$AB_OUT/summary.txt" || rc=1
+took install_check_plan
 # Issue #63: sessions between the installer's session check and its restart.
 bash "$HERE/install_restart_gate.sh" >>"$AB_OUT/summary.txt" || rc=1
+took install_restart_gate
 # Issue #194: a release that renamed a vendor file, checked by each side's install.sh.
 bash "$HERE/vendor_rename.sh" >>"$AB_OUT/summary.txt" || rc=1
+took vendor_rename
 # Issue #243: every checks/*.sh, after the sections above.  A new A/B check is a
 # new file in checks/ (or browser.d/ for a page check); never add a block here.
 export AB_A_DIR AB_B_DIR AB_PORT_A AB_PORT_B AB_OUT
 NODE_PATH="$pw_path" bash "$HERE/run_checks.sh" "$HERE/checks" "$AB_A_DIR/tests/ab/checks" >>"$AB_OUT/summary.txt" || rc=1
+while read -r name secs; do times="${times:+$times, }checks/$name ${secs}s"; done <"$AB_OUT/checks/times"
+t0=$SECONDS
 # Issue #212: Quit's ended frame reaches the quitting tab (in-process server per side).
 for side in A B; do
   dir=AB_${side}_DIR port=AB_PORT_${side}
@@ -169,6 +183,10 @@ for side in A B; do
   python3 -B "$HERE/quit_ended.py" run "${!dir}" "${!port}" >"$AB_OUT/quit-$side.json" 2>"$AB_OUT/quit-$side.err"
 done
 python3 -B "$HERE/quit_ended.py" summary "$AB_OUT/quit-A.json" "$AB_OUT/quit-B.json" >>"$AB_OUT/summary.txt" || rc=1
+took quit_ended
+# At the top: ghflow shows only the first 3000 bytes of summary.txt in the PR.
+{ printf 'Wall time %ss: %s\n\n' "$SECONDS" "$times"; cat "$AB_OUT/summary.txt"; } >"$AB_OUT/summary.new" &&
+  mv "$AB_OUT/summary.new" "$AB_OUT/summary.txt"
 cat "$AB_OUT/summary.txt"
 [ -s "$AB_OUT/summary.txt" ] || exit 1
 exit "$rc"
