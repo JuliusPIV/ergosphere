@@ -220,20 +220,55 @@ async function swapCheck(ctx, p) {
 }
 
 // A tap has no hover: a click on the bar link right after it changed opens
-// nothing.  The click time is read in the page to show it was inside 1 s.
-async function tapCheck(ctx, p) {
-  await focusTerm(p);
-  const why = await askSwap(p, '3', 'three');
-  if (why) return check(false, why);
-  const box = await p.locator('#link a').boundingBox();
-  const tab = tabWithin(ctx, 2000);
-  const ago = await p.evaluate(() => typeof linkChangedAt === 'undefined' ? -1 : Math.round(performance.now() - linkChangedAt));
-  await p.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  const t = await tab;
-  if (t) await t.close();
-  await p.mouse.move(box.x + box.width / 2, box.y + 300);
-  if (ago >= 1000) return check(false, `click came ${ago} ms after the change: not a test of the guard`);
-  return check(!t, `${t ? 'tab opened' : 'no tab'} for a click ${ago < 0 ? '?' : ago} ms after the change`);
+// nothing; a click once the guard's 1 s has passed opens it (#220).  The page
+// runs under Playwright's clock, paused before the link changes, so its
+// performance.now() moves only when the check moves it: host load cannot push
+// the first click out of the guard window (#268).  A document listener, which
+// runs after the bar's capture-phase guard, records whether each bar click was
+// cancelled; a cancelled click opens no tab.
+async function tapCheck(b) {
+  const ctx = await b.newContext({viewport: {width: 900, height: 600}});
+  try {
+    await ctx.clock.install();
+    const {p, s, met} = await openPage(ctx);
+    if (!met) return check(false, `no grok view at page size: ${seen(s)}`);
+    await ctx.route('https://ab.invalid/**', route => route.fulfill({contentType: 'text/html', body: '<p>ab</p>'}));
+    await p.evaluate(() => {
+      window.abBarClicks = [];
+      document.addEventListener('click', ev => {
+        if (ev.target.closest && ev.target.closest('#link a')) window.abBarClicks.push(ev.defaultPrevented);
+      });
+    });
+    // Install's clock runs no later than this process's Date.now(), so this
+    // never moves it back; at most it jumps 1 s ahead, as 1 s of waiting would.
+    await ctx.clock.pauseAt(Date.now() + 1000);
+    const pages = ctx.pages().length;
+    await pastPause();
+    await focusTerm(p);
+    // The link reaches the bar in the socket's message handler, not a timer,
+    // so it shows while the clock is paused.
+    await p.keyboard.press('3');
+    const r = await untilBar(ctx, p, x => /client_id=third-app$/.test(x.href));
+    lastLinkAt = Date.now();
+    if (!/client_id=third-app$/.test(r.href)) return check(false, `3 not handled: bar ${r.href.slice(8, 30) || 'none'}`);
+    const box = await p.evaluate(() => {
+      const q = document.querySelector('#link a').getBoundingClientRect();
+      return {x: q.left + q.width / 2, y: q.top + q.height / 2};
+    });
+    await p.mouse.click(box.x, box.y);
+    await ctx.clock.fastForward(1100);
+    const [tab] = await Promise.all([ctx.waitForEvent('page', {timeout: WAIT}), p.mouse.click(box.x, box.y)]);
+    await tab.waitForLoadState('domcontentloaded');
+    const got = tab.url();
+    const clicks = await p.evaluate(() => window.abBarClicks);
+    const tabs = ctx.pages().length - pages;
+    const inside = clicks[0] === true, after = clicks[1] === false && /client_id=third-app$/.test(got) && tabs === 1;
+    if (clicks.length !== 2) return check(false, `${clicks.length} bar click(s) seen, not 2`);
+    return check(inside && after,
+      `${inside ? 'no tab' : 'tab opened'} for a click inside the guard window; ${after ? 'tab' : 'no single tab'} after it`);
+  } finally {
+    await ctx.close();
+  }
 }
 
 async function openPage(ctx) {
@@ -490,8 +525,8 @@ async function run() {
     checks.link_key = await keyCheck(ctx, p);
     checks.link_spam = await spamCheck(ctx, p);
     checks.link_swap = await swapCheck(ctx, p);
-    checks.link_tap = await tapCheck(ctx, p);
     await ctx.close();
+    checks.link_tap = await tapCheck(b);
 
     ctx = await b.newContext({viewport: {width: 412, height: 839}, hasTouch: true, isMobile: true, deviceScaleFactor: 2});
     ({p, s, met} = await openPage(ctx));
