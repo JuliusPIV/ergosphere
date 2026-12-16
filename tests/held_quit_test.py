@@ -73,7 +73,10 @@ def watch(proc, port, deadline):
     server = node = None
     server_gone = node_gone = None
     end = time.monotonic() + deadline
-    while proc.poll() is None and time.monotonic() < end:
+    while True:
+        # Checked before the sample, so one sample always follows held_quit.py's
+        # exit: it can exit within one sleep of node's exit.
+        done = proc.poll() is not None or time.monotonic() >= end
         if server is None or node is None:
             for pid, argv in child_pids(proc.pid).items():
                 if server is None and "--port" in argv and str(port) in argv:
@@ -86,6 +89,8 @@ def watch(proc, port, deadline):
             server_gone = now
         if node is not None and node_gone is None and not alive(node):
             node_gone = now
+        if done:
+            break
         time.sleep(0.1)
     if proc.poll() is None:
         proc.kill()
